@@ -67,7 +67,7 @@ public class CameraFaceAuthController {
     };
     private final int mCamID;
     protected ErrorCallbackListener mErrorCallbackListener = (i, unused) -> {
-        if (!mStop) {
+        if (!this.mStop) {
             mHandler.sendEmptyMessage(CAM_MSG_ERROR);
         }
     };
