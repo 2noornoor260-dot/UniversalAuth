@@ -499,13 +499,8 @@ public class FaceAuthService extends Service {
                 if (mCameraEnrollController != null) {
                     stopEnroll();
                 }
-                try {
-                    if (mFaceReceiver != null) {
-                        mFaceReceiver.onError(5, 0);
-                    }
-                } catch (RemoteException e) {
-                    e.printStackTrace();
-                }
+                // Do not emit spurious onError(5,0) on explicit cancel(), which can race
+                // and terminate the next session during rapid lock/unlock cycles.
             });
         }
 

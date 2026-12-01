@@ -52,8 +52,14 @@ class SmartFaceEngine(context: Context) {
         const val KEY_NIGHT_LIGHT_BRIGHTNESS = "night_fill_light_brightness"
         const val KEY_UNLOCK_CHIME_TYPE = "unlock_chime_type"
         const val KEY_CAPSULE_ANIM = "dynamic_capsule_anim"
+        const val KEY_CAPSULE_SPEED = "capsule_anim_speed" // 0=Cinematic, 1=Graceful (default), 2=Snappy
         const val KEY_HAPTIC_FEEDBACK = "haptic_feedback"
+        const val KEY_POCKET_PROTECTION = "pocket_protection"
         const val KEY_SECURITY_LEVEL = "security_level" // 0=Balanced, 1=High (default), 2=Maximum
+
+        const val CAPSULE_SPEED_CINEMATIC = 0
+        const val CAPSULE_SPEED_GRACEFUL = 1
+        const val CAPSULE_SPEED_SNAPPY = 2
 
         const val SECURITY_BALANCED = 0
         const val SECURITY_HIGH = 1
@@ -66,6 +72,11 @@ class SmartFaceEngine(context: Context) {
         @JvmField var currentEnrollPercent: Float = 0f
         @JvmField var currentEnrollStage: Int = 0
         @JvmField var lastFrameLuma: Float = -1f
+        @JvmField var lastFrameP85Luma: Float = -1f
+        @JvmField var sessionFrameCount: Int = 0
+        @JvmField var lastUnlockDurationMs: Long = 0L
+        @JvmField var isRecognizerModelReady: Boolean = false
+        @JvmField var isAntiSpoofModelReady: Boolean = false
 
         @Volatile
         private var feedbackListener: VerificationFeedbackListener? = null
@@ -187,6 +198,7 @@ class SmartFaceEngine(context: Context) {
                 recInputBuffer = ByteBuffer.allocateDirect(4 * recInputSize * recInputSize * 3)
                     .order(ByteOrder.nativeOrder())
                 recPixelScratch = IntArray(recInputSize * recInputSize)
+                isRecognizerModelReady = true
                 Log.i(TAG, "Loaded face_recognition.tflite: input=${inShape.contentToString()}, outDim=$recOutputSize")
             }
         } catch (e: Exception) {
@@ -224,6 +236,9 @@ class SmartFaceEngine(context: Context) {
                     TAG,
                     "Loaded minifasnet.tflite: type=$antiSpoofModelType, in=${inShape.contentToString()}, " +
                             "outCount=$outCount, out0=$spoofOutputSize, out1=$spoofSecondOutputSize"
+                )
+                isAntiSpoofModelReady = (antiSpoofModelType != AntiSpoofModelType.NONE)
+                Log.d(TAG, "AntiSpoof ready=$isAntiSpoofModelReady"
                 )
             }
         } catch (e: Exception) {
@@ -283,6 +298,9 @@ class SmartFaceEngine(context: Context) {
 
     fun resetSessionState() {
         verifySessionStartMs = 0L
+        sessionFrameCount = 0
+        lastFrameLuma = -1f
+        lastFrameP85Luma = -1f
         lastVerifyCallTimeMs = 0L
         prevFrameEmbedding = null
         prevFrameTimeMs = 0L
@@ -480,10 +498,12 @@ class SmartFaceEngine(context: Context) {
         // CRITICAL FIX: Detect new session using lastVerifyCallTimeMs (NOT prevFrameTimeMs!)
         if (verifySessionStartMs == 0L || (now - lastVerifyCallTimeMs) > 2500L) {
             verifySessionStartMs = now
+            sessionFrameCount = 0
             continuousFailStartMs = 0L
             prevFrameEmbedding = null
             prevFrameTimeMs = 0L
         }
+        sessionFrameCount++
         lastVerifyCallTimeMs = now
 
         val templatesSnapshot = synchronized(templateLock) { enrolledTemplates.toList() }
@@ -624,7 +644,10 @@ class SmartFaceEngine(context: Context) {
                     }
                 }
 
-                // Verified! Reset transient state
+                // Verified! Record latency & reset transient state
+                if (verifySessionStartMs > 0L) {
+                    lastUnlockDurationMs = (now - verifySessionStartMs).coerceAtLeast(1L)
+                }
                 resetSessionState()
 
                 // Safe adaptive learning: update only under strong match & good lighting
@@ -817,16 +840,30 @@ class SmartFaceEngine(context: Context) {
     private fun updateSceneLuma(nv21: ByteArray, width: Int, height: Int) {
         val frameSize = width * height
         if (nv21.size < frameSize || frameSize <= 0) return
+        val hist = IntArray(256)
         var sum = 0L
         var samples = 0
         var i = 0
         while (i < frameSize) {
-            sum += (nv21[i].toInt() and 0xFF)
+            val y = nv21[i].toInt() and 0xFF
+            sum += y
+            hist[y]++
             samples++
             i += 16
         }
         if (samples > 0) {
             lastFrameLuma = sum.toFloat() / samples.toFloat()
+            val targetCount = (samples * 85) / 100
+            var acc = 0
+            var p85 = 0
+            for (bin in 0..255) {
+                acc += hist[bin]
+                if (acc >= targetCount) {
+                    p85 = bin
+                    break
+                }
+            }
+            lastFrameP85Luma = p85.toFloat()
         }
     }
 

@@ -313,12 +313,23 @@ public class Module implements IXposedHookLoadPackage {
         BroadcastReceiver userPresentReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context ctx, Intent intent) {
-                if (intent != null && Intent.ACTION_USER_PRESENT.equals(intent.getAction())) {
+                if (intent == null || intent.getAction() == null) return;
+                String act = intent.getAction();
+                if (Intent.ACTION_USER_PRESENT.equals(act)) {
                     recordSuccessfulUnlock();
+                    if (cachedKum != null) {
+                        XposedHelpers.setAdditionalInstanceField(cachedKum, KEYGUARD_UPDATE_MONITOR_LAST_MODE, false);
+                    }
+                } else if (Intent.ACTION_SCREEN_OFF.equals(act)) {
+                    if (cachedKum != null) {
+                        XposedHelpers.setAdditionalInstanceField(cachedKum, KEYGUARD_UPDATE_MONITOR_LAST_MODE, false);
+                    }
                 }
             }
         };
-        IntentFilter userFilter = new IntentFilter(Intent.ACTION_USER_PRESENT);
+        IntentFilter userFilter = new IntentFilter();
+        userFilter.addAction(Intent.ACTION_USER_PRESENT);
+        userFilter.addAction(Intent.ACTION_SCREEN_OFF);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             context.registerReceiver(userPresentReceiver, userFilter, Context.RECEIVER_EXPORTED);
         } else {

@@ -28,29 +28,49 @@ public class CameraFaceAuthController {
     private static final int CAM_MSG_ERROR = 101;
     private static final int CAM_MSG_STATE_UPDATE = 102;
     private static final int CAM_MSG_OPEN = 103;
-    private static final int MATCH_TIME_OUT_NO_FACE_MS = 3200;
-    private static final int MATCH_TIME_OUT_WITH_FACE_MS = 5000;
+    private static final int MATCH_TIME_OUT_NO_FACE_MS = 3400;
+    private static final int MATCH_TIME_OUT_WITH_FACE_MS = 5200;
     private static final int MSG_FACE_UNLOCK_COMPARE = 1003;
     private static final int MSG_FACE_UNLOCK_DETECT_AREA = 1004;
     private static final int MSG_TIME_OUT_NO_FACE = 1;
     private static final int MSG_TIME_OUT_WITH_FACE = 2;
+    private static final int MAX_OPEN_RETRIES = 2;
     private static final String TAG = CameraFaceAuthController.class.getSimpleName();
     private static HandlerThread mFaceUnlockThread;
     private final Context mContext;
     private final Handler mHandler = new Handler(Looper.getMainLooper(), new HandlerCallback());
+    private int mOpenRetryCount = 0;
+
     private final CameraListener mCameraListener = new CameraListener() {
         @Override
         public void onComplete(Object unused) {
-            mHandler.sendEmptyMessage(CAM_MSG_STATE_UPDATE);
+            if (!mStop) {
+                mHandler.sendEmptyMessage(CAM_MSG_STATE_UPDATE);
+            }
         }
 
         @Override
         public void onError(Exception exc) {
+            if (mStop) return;
+            // On rapid lock/unlock cycles, camera hardware may still be releasing for ~100ms;
+            // retry cleanly before giving up!
+            if (mCameraState == CameraState.CAMERA_OPENED && mOpenRetryCount < MAX_OPEN_RETRIES) {
+                mOpenRetryCount++;
+                Log.w(TAG, "Camera busy during open, retrying (" + mOpenRetryCount + "/" + MAX_OPEN_RETRIES + ")");
+                mCameraState = CameraState.CAMERA_IDLE;
+                mHandler.removeMessages(CAM_MSG_OPEN);
+                mHandler.sendEmptyMessageDelayed(CAM_MSG_OPEN, 140L);
+                return;
+            }
             mHandler.sendEmptyMessage(CAM_MSG_ERROR);
         }
     };
     private final int mCamID;
-    protected ErrorCallbackListener mErrorCallbackListener = (i, unused) -> mHandler.sendEmptyMessage(CAM_MSG_ERROR);
+    protected ErrorCallbackListener mErrorCallbackListener = (i, unused) -> {
+        if (!mStop) {
+            mHandler.sendEmptyMessage(CAM_MSG_ERROR);
+        }
+    };
     private volatile ServiceCallback mCallback;
     @SuppressWarnings("deprecation")
     private Camera.Parameters mCameraParam;
@@ -68,9 +88,6 @@ public class CameraFaceAuthController {
     private final ByteBufferCallbackListener mByteBufferListener = (i, byteBuffer) -> {
         if (!this.mComparing && !this.mStop) {
             mComparing = true;
-            if (Util.DEBUG) {
-                Log.d(CameraFaceAuthController.TAG, "Camera frame arrival");
-            }
             Handler h = this.mFaceUnlockHandler;
             if (h != null) {
                 Message obtain = Message.obtain(h, MSG_FACE_UNLOCK_COMPARE);
@@ -100,6 +117,7 @@ public class CameraFaceAuthController {
         mStop = false;
         mCompareSuccess = false;
         mComparing = false;
+        mOpenRetryCount = 0;
         if (mCamOpenDelay > 0) {
             mHandler.sendEmptyMessageDelayed(CAM_MSG_OPEN, mCamOpenDelay);
         } else {
@@ -108,7 +126,6 @@ public class CameraFaceAuthController {
     }
 
     private void handleCameraOpen() {
-        Log.i(TAG, "handleCameraOpen enter");
         if (mStop) return;
         if (mCamID == -1) {
             Log.d(TAG, "No front camera, stop face unlock");
@@ -116,10 +133,9 @@ public class CameraFaceAuthController {
             return;
         }
         initWorkHandler();
-        CameraService.openCamera(mCamID, mErrorCallbackListener, mCameraListener);
         mCameraState = CameraState.CAMERA_OPENED;
+        CameraService.openCamera(mCamID, mErrorCallbackListener, mCameraListener);
         resetTimeout(0);
-        Log.i(TAG, "handleCameraOpen exit");
     }
 
     private void stopSelf() {
@@ -127,6 +143,7 @@ public class CameraFaceAuthController {
     }
 
     public void stop() {
+        if (mStop && mCameraState == CameraState.CAMERA_IDLE) return;
         Log.i(TAG, "stop enter");
         mStop = true;
         if (mFaceUnlockHandler != null) {
@@ -135,9 +152,10 @@ public class CameraFaceAuthController {
         }
         mHandler.removeMessages(CAM_MSG_OPEN);
         mHandler.removeMessages(CAM_MSG_STATE_UPDATE);
+        mHandler.removeMessages(CAM_MSG_ERROR);
         mHandler.removeMessages(MSG_TIME_OUT_NO_FACE);
         mHandler.removeMessages(MSG_TIME_OUT_WITH_FACE);
-        CameraService.clearQueue();
+
         if (mCameraState == CameraState.CAMERA_PREVIEW_STARTED) {
             CameraService.setPreviewCallback(null, false, null);
             CameraService.addCallbackBuffer(null, null);
@@ -147,6 +165,13 @@ public class CameraFaceAuthController {
             CameraService.closeCamera(null);
         } else if (mCameraState != CameraState.CAMERA_IDLE) {
             CameraService.closeCamera(null);
+        }
+        if (mTexture != null) {
+            try {
+                mTexture.release();
+            } catch (Throwable ignored) {
+            }
+            mTexture = null;
         }
         mCameraState = CameraState.CAMERA_IDLE;
         mCallback = null;
@@ -162,7 +187,7 @@ public class CameraFaceAuthController {
     }
 
     private void initWorkHandler() {
-        if (mFaceUnlockThread == null) {
+        if (mFaceUnlockThread == null || !mFaceUnlockThread.isAlive()) {
             mFaceUnlockThread = new HandlerThread("Camera Face unlock", Process.THREAD_PRIORITY_DISPLAY);
             mFaceUnlockThread.start();
         }
@@ -202,6 +227,10 @@ public class CameraFaceAuthController {
                 mCameraState = CameraState.CAMERA_PARAM_READ;
                 CameraService.readParameters(mReadParamListener, mCameraListener);
             } else if (i == 2) {
+                if (mCameraParam == null) {
+                    mHandler.sendEmptyMessage(CAM_MSG_ERROR);
+                    return;
+                }
                 mCameraState = CameraState.CAMERA_PARAM_SET;
                 mPreviewSize = CameraUtil.calBestPreviewSize(mCameraParam, 480, 640);
                 int width = mPreviewSize.width;
@@ -210,7 +239,6 @@ public class CameraFaceAuthController {
                 mCameraParam.setPreviewFormat(ImageFormat.NV21);
                 mFrame = ByteBuffer.allocateDirect(getPreviewBufferSize(width, height));
                 CameraService.writeParameters(mCameraListener);
-                Log.d(TAG, "preview size " + mPreviewSize.height + " " + mPreviewSize.width);
                 if (mFaceUnlockHandler != null) {
                     mFaceUnlockHandler.sendEmptyMessage(MSG_FACE_UNLOCK_DETECT_AREA);
                 }
@@ -272,9 +300,7 @@ public class CameraFaceAuthController {
     class HandlerCallback implements Handler.Callback {
         @Override
         public boolean handleMessage(Message message) {
-            if (Util.DEBUG) {
-                Log.i(CameraFaceAuthController.TAG, "handleMessage : " + message);
-            }
+            if (mStop && message.what != CAM_MSG_OPEN) return true;
             if (message.what == MSG_TIME_OUT_NO_FACE || message.what == MSG_TIME_OUT_WITH_FACE) {
                 boolean z = message.what == MSG_TIME_OUT_WITH_FACE;
                 ServiceCallback cb = mCallback;

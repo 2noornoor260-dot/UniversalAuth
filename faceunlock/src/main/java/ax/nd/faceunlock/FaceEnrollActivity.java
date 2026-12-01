@@ -24,6 +24,7 @@ import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.RemoteException;
+import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.Surface;
@@ -277,19 +278,19 @@ public class FaceEnrollActivity extends FaceBaseActivity {
         switch (rot) {
             case Surface.ROTATION_90:
                 lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-                lp.topMargin = dp(8);
+                lp.topMargin = dp(10);
                 break;
             case Surface.ROTATION_180:
                 lp.gravity = Gravity.LEFT | Gravity.CENTER_VERTICAL;
-                lp.leftMargin = dp(8);
+                lp.leftMargin = dp(10);
                 break;
             case Surface.ROTATION_270:
                 lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-                lp.bottomMargin = dp(8);
+                lp.bottomMargin = dp(10);
                 break;
             default:
                 lp.gravity = Gravity.RIGHT | Gravity.CENTER_VERTICAL;
-                lp.rightMargin = dp(8);
+                lp.rightMargin = dp(10);
                 break;
         }
         mCameraArrowGuide.setLayoutParams(lp);
@@ -301,11 +302,24 @@ public class FaceEnrollActivity extends FaceBaseActivity {
         positionCameraArrowGuide();
     }
 
+    /**
+     * Responsive, large-format Apple-style enrollment UI:
+     * Dynamically scales the circular camera preview to ~72% of screen short-side (up to 460dp on tablets!)
+     * so your face is crystal-clear and easy to position.
+     */
     private void init() {
         int pageBg = mIsDarkTheme ? Color.parseColor("#000000") : Color.parseColor("#F5F5F7");
         int primaryText = mIsDarkTheme ? Color.parseColor("#FFFFFF") : Color.parseColor("#1D1D1F");
+        int secondaryText = Color.parseColor("#8E8E93");
         int pillBg = mIsDarkTheme ? Color.parseColor("#1C1C1E") : Color.parseColor("#E5E5EA");
         int appleBlue = mIsDarkTheme ? Color.parseColor("#0A84FF") : Color.parseColor("#007AFF");
+
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int minScreenPx = Math.min(dm.widthPixels, dm.heightPixels);
+        int maxOuterByHeight = (int) (dm.heightPixels * 0.56f);
+        int desiredOuter = Math.min((int) (minScreenPx * 0.78f), maxOuterByHeight);
+        int outerRingSize = Math.max(dp(336), Math.min(desiredOuter, dp(480)));
+        int camCircleSize = outerRingSize - dp(30);
 
         mRootFrame = new FrameLayout(this);
         mRootFrame.setBackgroundColor(pageBg);
@@ -313,16 +327,32 @@ public class FaceEnrollActivity extends FaceBaseActivity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER_HORIZONTAL);
-        root.setPadding(dp(24), dp(24), dp(24), dp(32));
+        root.setPadding(dp(20), dp(22), dp(20), dp(28));
         root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
 
+        // Clean modern header
+        TextView titleTv = new TextView(this);
+        titleTv.setText("إعداد التعرّف على الوجه");
+        titleTv.setTextSize(22f);
+        titleTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        titleTv.setTextColor(primaryText);
+        titleTv.setGravity(Gravity.CENTER);
+        titleTv.setPadding(0, dp(6), 0, dp(4));
+        root.addView(titleTv);
+
+        TextView subtitleTv = new TextView(this);
+        subtitleTv.setText("انظر نحو الكاميرا وحرّك رأسك ببطء لإكمال الدائرة");
+        subtitleTv.setTextSize(13.5f);
+        subtitleTv.setTextColor(secondaryText);
+        subtitleTv.setGravity(Gravity.CENTER);
+        subtitleTv.setPadding(dp(12), 0, dp(12), dp(10));
+        root.addView(subtitleTv);
+
         View topSpacer = new View(this);
-        topSpacer.setLayoutParams(new LinearLayout.LayoutParams(1, 0, 0.75f));
+        topSpacer.setLayoutParams(new LinearLayout.LayoutParams(1, 0, 0.55f));
         root.addView(topSpacer);
 
-        int outerRingSize = dp(306);
-        int camCircleSize = dp(274);
-
+        // Extra-large, crystal-clear circular camera preview + 4 thick glowing arcs
         FrameLayout cameraRingContainer = new FrameLayout(this);
         cameraRingContainer.setLayoutParams(new LinearLayout.LayoutParams(outerRingSize, outerRingSize));
 
@@ -347,22 +377,29 @@ public class FaceEnrollActivity extends FaceBaseActivity {
 
         mFaceEnrollMsg = new TextView(this);
         mFaceEnrollMsg.setText(SmartFaceEngine.currentEnrollHint);
-        mFaceEnrollMsg.setTextSize(18f);
-        mFaceEnrollMsg.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        mFaceEnrollMsg.setTextSize(19.5f);
+        mFaceEnrollMsg.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         mFaceEnrollMsg.setTextColor(primaryText);
         mFaceEnrollMsg.setGravity(Gravity.CENTER);
-        mFaceEnrollMsg.setPadding(dp(16), dp(26), dp(16), dp(6));
+        mFaceEnrollMsg.setPadding(dp(16), dp(22), dp(16), dp(8));
         root.addView(mFaceEnrollMsg);
 
+        // Sleek step badge pill
         mStepBadgeText = new TextView(this);
         mStepBadgeText.setText("الزاوية 1 من 4");
         mStepBadgeText.setTextSize(13.5f);
+        mStepBadgeText.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         mStepBadgeText.setTextColor(appleBlue);
         mStepBadgeText.setGravity(Gravity.CENTER);
-        root.addView(mStepBadgeText);
+        mStepBadgeText.setPadding(dp(18), dp(6), dp(18), dp(6));
+        GradientDrawable badgeBg = new GradientDrawable();
+        badgeBg.setColor(mIsDarkTheme ? Color.parseColor("#1A0A84FF") : Color.parseColor("#1A007AFF"));
+        badgeBg.setCornerRadius(dp(16));
+        mStepBadgeText.setBackground(badgeBg);
+        root.addView(mStepBadgeText, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         View bottomSpacer = new View(this);
-        bottomSpacer.setLayoutParams(new LinearLayout.LayoutParams(1, 0, 1.0f));
+        bottomSpacer.setLayoutParams(new LinearLayout.LayoutParams(1, 0, 0.75f));
         root.addView(bottomSpacer);
 
         TextView cancelPillBtn = new TextView(this);
@@ -371,7 +408,7 @@ public class FaceEnrollActivity extends FaceBaseActivity {
         cancelPillBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         cancelPillBtn.setTextColor(primaryText);
         cancelPillBtn.setGravity(Gravity.CENTER);
-        cancelPillBtn.setPadding(dp(36), dp(14), dp(36), dp(14));
+        cancelPillBtn.setPadding(dp(38), dp(13), dp(38), dp(13));
         GradientDrawable pillDrawable = new GradientDrawable();
         pillDrawable.setColor(pillBg);
         pillDrawable.setCornerRadius(dp(26));
@@ -422,7 +459,7 @@ public class FaceEnrollActivity extends FaceBaseActivity {
         }
         if (mStepBadgeText != null) {
             int step = Math.min(stage + 1, 4);
-            mStepBadgeText.setText(stage >= 4 ? "اكتملت الزوايا الأربع" : ("الزاوية " + step + " من 4"));
+            mStepBadgeText.setText(stage >= 4 ? "اكتملت الزوايا الأربع ✓" : ("الزاوية " + step + " من 4"));
         }
     }
 
@@ -458,6 +495,7 @@ public class FaceEnrollActivity extends FaceBaseActivity {
     private static class FourSegmentAppleArcView extends View {
         private final Paint inactiveArcPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint activeArcPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint activeGlowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint doneArcPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF oval = new RectF();
         private int currentStage = 0;
@@ -467,17 +505,23 @@ public class FaceEnrollActivity extends FaceBaseActivity {
         FourSegmentAppleArcView(Context ctx, boolean dark) {
             super(ctx);
             float d = ctx.getResources().getDisplayMetrics().density;
-            float strokeW = 7.0f * d;
+            float strokeW = 8.2f * d;
 
             inactiveArcPaint.setColor(dark ? Color.parseColor("#2C2C2E") : Color.parseColor("#D1D1D6"));
             inactiveArcPaint.setStyle(Paint.Style.STROKE);
             inactiveArcPaint.setStrokeCap(Paint.Cap.ROUND);
             inactiveArcPaint.setStrokeWidth(strokeW);
 
-            activeArcPaint.setColor(dark ? Color.parseColor("#0A84FF") : Color.parseColor("#007AFF"));
+            int activeCol = dark ? Color.parseColor("#0A84FF") : Color.parseColor("#007AFF");
+            activeArcPaint.setColor(activeCol);
             activeArcPaint.setStyle(Paint.Style.STROKE);
             activeArcPaint.setStrokeCap(Paint.Cap.ROUND);
-            activeArcPaint.setStrokeWidth(strokeW + 1.2f * d);
+            activeArcPaint.setStrokeWidth(strokeW + 1.4f * d);
+
+            activeGlowPaint.setColor(activeCol);
+            activeGlowPaint.setStyle(Paint.Style.STROKE);
+            activeGlowPaint.setStrokeCap(Paint.Cap.ROUND);
+            activeGlowPaint.setStrokeWidth(strokeW + 7.5f * d);
 
             doneArcPaint.setColor(dark ? Color.parseColor("#30D158") : Color.parseColor("#34C759"));
             doneArcPaint.setStyle(Paint.Style.STROKE);
@@ -485,7 +529,7 @@ public class FaceEnrollActivity extends FaceBaseActivity {
             doneArcPaint.setStrokeWidth(strokeW);
 
             pulseAnim = ValueAnimator.ofFloat(0f, 1f);
-            pulseAnim.setDuration(850L);
+            pulseAnim.setDuration(900L);
             pulseAnim.setRepeatCount(ValueAnimator.INFINITE);
             pulseAnim.setRepeatMode(ValueAnimator.REVERSE);
             pulseAnim.setInterpolator(new LinearInterpolator());
@@ -507,23 +551,23 @@ public class FaceEnrollActivity extends FaceBaseActivity {
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
             float d = getResources().getDisplayMetrics().density;
-            float pad = 6f * d;
+            float pad = 8.5f * d;
             oval.set(pad, pad, getWidth() - pad, getHeight() - pad);
 
             float[] startAngles = new float[]{-36f, 144f, 234f, 54f};
             float sweep = 72f;
 
             for (int i = 0; i < 4; i++) {
-                Paint p;
                 if (i < currentStage) {
-                    p = doneArcPaint;
+                    canvas.drawArc(oval, startAngles[i], sweep, false, doneArcPaint);
                 } else if (i == currentStage) {
-                    activeArcPaint.setAlpha((int) (185 + 70 * pulse));
-                    p = activeArcPaint;
+                    activeGlowPaint.setAlpha((int) (26 + 34 * pulse));
+                    canvas.drawArc(oval, startAngles[i], sweep, false, activeGlowPaint);
+                    activeArcPaint.setAlpha((int) (195 + 60 * pulse));
+                    canvas.drawArc(oval, startAngles[i], sweep, false, activeArcPaint);
                 } else {
-                    p = inactiveArcPaint;
+                    canvas.drawArc(oval, startAngles[i], sweep, false, inactiveArcPaint);
                 }
-                canvas.drawArc(oval, startAngles[i], sweep, false, p);
             }
         }
 
@@ -566,7 +610,7 @@ public class FaceEnrollActivity extends FaceBaseActivity {
             arrowPaint.setStyle(Paint.Style.STROKE);
             arrowPaint.setStrokeCap(Paint.Cap.ROUND);
             arrowPaint.setStrokeJoin(Paint.Join.ROUND);
-            arrowPaint.setStrokeWidth(2.4f * d);
+            arrowPaint.setStrokeWidth(2.5f * d);
 
             pulseAnim = ValueAnimator.ofFloat(0f, 1f);
             pulseAnim.setDuration(880L);
@@ -599,8 +643,8 @@ public class FaceEnrollActivity extends FaceBaseActivity {
         protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
             float d = getResources().getDisplayMetrics().density;
             boolean horizontalPill = (displayRotation == Surface.ROTATION_90 || displayRotation == Surface.ROTATION_270);
-            int w = (int) ((horizontalPill ? 92f : 42f) * d);
-            int h = (int) ((horizontalPill ? 42f : 92f) * d);
+            int w = (int) ((horizontalPill ? 96f : 44f) * d);
+            int h = (int) ((horizontalPill ? 44f : 96f) * d);
             setMeasuredDimension(w, h);
         }
 

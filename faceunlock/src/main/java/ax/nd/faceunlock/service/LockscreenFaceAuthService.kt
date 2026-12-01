@@ -43,6 +43,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.*
 
 class LockscreenFaceAuthService :
@@ -53,7 +54,7 @@ class LockscreenFaceAuthService :
 
     private var windowManager: WindowManager? = null
 
-    // 1. Night Fill Light Panel (latched per session to prevent flicker, adjustable brightness)
+    // 1. Night Fill Light Panel (strictly pitch-dark rooms only, latched per session, zero flicker)
     private var fillLightView: NightFillLightPanelView? = null
     private var fillLightAdded: Boolean = false
     private var fillLightLatchedOn: Boolean = false
@@ -72,10 +73,13 @@ class LockscreenFaceAuthService :
         screenBrightness = -1.0f
     }
 
-    // 2. 120fps Liquid Waterdrop Bezel Capsule (Monochrome #000000 AMOLED + #FFFFFF crisp symbols)
+    // 2. 260fps-Feel Liquid Waterdrop Bezel Capsule (Monochrome #000000 AMOLED + Living #FFFFFF Glyph)
     private var notchView: LiquidWaterdropFaceIdCapsuleView? = null
     private var notchAdded: Boolean = false
     private var currentNotchEdge: CameraEdge = CameraEdge.RIGHT
+    private val notchTokenGen = AtomicLong(0L)
+    @Volatile private var activeNotchToken: Long = 0L
+
     private val notchParams = WindowManager.LayoutParams(
         WindowManager.LayoutParams.WRAP_CONTENT,
         WindowManager.LayoutParams.WRAP_CONTENT,
@@ -102,11 +106,13 @@ class LockscreenFaceAuthService :
     private var displayManager: DisplayManager? = null
     private var sensorManager: SensorManager? = null
     private var lightSensor: Sensor? = null
+    private var proximitySensor: Sensor? = null
     private var vibrator: Vibrator? = null
     private var handler: Handler? = null
 
     private var showStartTimeMs: Long = 0L
     private var latestLuxReading: Float = -1f
+    private var isProximityNear: Boolean = false
     private var darkConfirmTicks: Int = 0
 
     private lateinit var serviceJob: Job
@@ -133,12 +139,18 @@ class LockscreenFaceAuthService :
         }
     }
 
+    private val screenOnSafetyFallback = Runnable {
+        if (!active && !isPreviewRunning) {
+            doubleCheckLockscreenState()
+        }
+    }
+
     private val ambientDarknessMonitor = object : Runnable {
         override fun run() {
             if (!active || fillLightLatchedOn) return
             evaluateNightFillLightNeed()
             if (active && !fillLightLatchedOn) {
-                handler?.postDelayed(this, 150L)
+                handler?.postDelayed(this, 180L)
             }
         }
     }
@@ -159,6 +171,7 @@ class LockscreenFaceAuthService :
         sensorManager = getSystemService()
         vibrator = getSystemService()
         lightSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_LIGHT)
+        proximitySensor = sensorManager?.getDefaultSensor(Sensor.TYPE_PROXIMITY)
         handler = Handler(Looper.getMainLooper())
 
         displayManager?.registerDisplayListener(displayListener, handler)
@@ -193,45 +206,50 @@ class LockscreenFaceAuthService :
     private fun runLiveCapsulePreview(mode: String) {
         if (active) return
         isPreviewRunning = true
-        showWaterdropNotch()
+        val token = showWaterdropNotch()
         val view = notchView ?: run {
             isPreviewRunning = false
             return
         }
+        // Let the user watch the graceful liquid emergence first, then living face engagement
         handler?.postDelayed({
-            if (!isPreviewRunning) return@postDelayed
-            view.setScanningEngagement(true, 0.55f)
-        }, 420L)
+            if (!isPreviewRunning || activeNotchToken != token) return@postDelayed
+            view.setScanningEngagement(true, 0.50f)
+        }, 720L)
         handler?.postDelayed({
-            if (!isPreviewRunning) return@postDelayed
-            view.setScanningEngagement(true, 0.92f)
-        }, 900L)
+            if (!isPreviewRunning || activeNotchToken != token) return@postDelayed
+            view.setScanningEngagement(true, 0.94f)
+        }, 1450L)
 
         if (mode == "reject") {
             handler?.postDelayed({
-                if (!isPreviewRunning) return@postDelayed
+                if (!isPreviewRunning || activeNotchToken != token) return@postDelayed
                 playHaptic(isSuccess = false)
                 view.triggerRefinedWhiteLockRejectOnce()
-            }, 1350L)
+            }, 2050L)
             handler?.postDelayed({
-                if (!isPreviewRunning) return@postDelayed
+                if (!isPreviewRunning || activeNotchToken != token) return@postDelayed
                 view.retractIntoBezel {
-                    isPreviewRunning = false
-                    removeNotchOverlay()
+                    if (activeNotchToken == token) {
+                        isPreviewRunning = false
+                        removeNotchOverlay(token)
+                    }
                 }
-            }, 2650L)
+            }, 3550L)
         } else {
             handler?.postDelayed({
-                if (!isPreviewRunning) return@postDelayed
+                if (!isPreviewRunning || activeNotchToken != token) return@postDelayed
                 val smartPrefs = getSharedPreferences(SmartFaceEngine.PREFS_NAME, Context.MODE_PRIVATE)
                 val chimeType = smartPrefs.getString(SmartFaceEngine.KEY_UNLOCK_CHIME_TYPE, "apple_glass") ?: "apple_glass"
                 if (chimeType != "none") AppleAcousticChimePlayer.play(chimeType)
                 playHaptic(isSuccess = true)
-                view.morphSphereToUnlockedWhitePadlockAndRetract {
-                    isPreviewRunning = false
-                    removeNotchOverlay()
+                view.morphGlyphToUnlockedPadlockAndRetract {
+                    if (activeNotchToken == token) {
+                        isPreviewRunning = false
+                        removeNotchOverlay(token)
+                    }
                 }
-            }, 1380L)
+            }, 2050L)
         }
     }
 
@@ -239,6 +257,7 @@ class LockscreenFaceAuthService :
         val intentFilter = IntentFilter().apply {
             addAction(Intent.ACTION_USER_PRESENT)
             addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
         }
         unlockReceiver = object : BroadcastReceiver() {
             override fun onReceive(p0: Context?, p1: Intent?) {
@@ -249,10 +268,20 @@ class LockscreenFaceAuthService :
                             reconfigureUnlockHook()
                         }
                         prefs.failedUnlockAttempts.set(0)
+                        handler?.removeCallbacks(screenOnSafetyFallback)
                         forceImmediateCleanup()
                     }
                     Intent.ACTION_SCREEN_OFF -> {
+                        handler?.removeCallbacks(screenOnSafetyFallback)
                         forceImmediateCleanup()
+                    }
+                    Intent.ACTION_SCREEN_ON -> {
+                        // Safety net for rapid lock/unlock cycles: if earlyUnlockHook broadcast was missed,
+                        // start Face ID automatically after 140ms if keyguard is still locked.
+                        if (booted && !active) {
+                            handler?.removeCallbacks(screenOnSafetyFallback)
+                            handler?.postDelayed(screenOnSafetyFallback, 140L)
+                        }
                     }
                 }
             }
@@ -306,6 +335,7 @@ class LockscreenFaceAuthService :
             override fun onReceive(p0: Context?, p1: Intent) {
                 val mode = p1.getBooleanExtra(XposedConstants.EXTRA_EARLY_UNLOCK_MODE, false)
                 if (mode) {
+                    handler?.removeCallbacks(screenOnSafetyFallback)
                     show()
                 } else {
                     hide(animated = true)
@@ -371,6 +401,12 @@ class LockscreenFaceAuthService :
         if (active) return
         if (!Util.isFaceUnlockEnrolled(this)) return
 
+        val smartPrefs = getSharedPreferences(SmartFaceEngine.PREFS_NAME, Context.MODE_PRIVATE)
+        if (smartPrefs.getBoolean(SmartFaceEngine.KEY_POCKET_PROTECTION, true) && isProximityNear) {
+            Log.d(TAG, "Pocket/cover proximity detected — skipping Face ID wake")
+            return
+        }
+
         isPreviewRunning = false
         active = true
         showStartTimeMs = System.currentTimeMillis()
@@ -378,21 +414,26 @@ class LockscreenFaceAuthService :
         darkConfirmTicks = 0
         fillLightLatchedOn = false
         SmartFaceEngine.lastFrameLuma = -1f
+        SmartFaceEngine.lastFrameP85Luma = -1f
+        SmartFaceEngine.sessionFrameCount = 0
 
         lightSensor?.let {
             sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
         }
+        proximitySensor?.let {
+            sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
+        }
 
-        val smartPrefs = getSharedPreferences(SmartFaceEngine.PREFS_NAME, Context.MODE_PRIVATE)
         if (smartPrefs.getBoolean(SmartFaceEngine.KEY_CAPSULE_ANIM, true)) {
             showWaterdropNotch()
         }
 
         handler?.removeCallbacks(autoTimeoutRunnable)
-        handler?.postDelayed(autoTimeoutRunnable, 5500L)
+        handler?.postDelayed(autoTimeoutRunnable, 5800L)
 
+        // Wait 650ms for camera Auto-Exposure to settle before evaluating night fill light!
         handler?.removeCallbacks(ambientDarknessMonitor)
-        handler?.postDelayed(ambientDarknessMonitor, 260L)
+        handler?.postDelayed(ambientDarknessMonitor, 650L)
 
         controller?.start()
     }
@@ -409,12 +450,13 @@ class LockscreenFaceAuthService :
             controller?.stop()
         }
 
+        val token = activeNotchToken
         if (animated && notchAdded && notchView != null) {
             notchView?.retractIntoBezel {
-                removeNotchOverlay()
+                removeNotchOverlay(token)
             }
         } else {
-            removeNotchOverlay()
+            removeNotchOverlay(token)
         }
     }
 
@@ -422,6 +464,7 @@ class LockscreenFaceAuthService :
         isPreviewRunning = false
         handler?.removeCallbacks(autoTimeoutRunnable)
         handler?.removeCallbacks(ambientDarknessMonitor)
+        handler?.removeCallbacks(screenOnSafetyFallback)
         sensorManager?.unregisterListener(this)
         fillLightLatchedOn = false
         if (active) {
@@ -429,7 +472,7 @@ class LockscreenFaceAuthService :
             controller?.stop()
         }
         hideFillLightPanel(animated = false)
-        removeNotchOverlay()
+        removeNotchOverlay(activeNotchToken)
     }
 
     private fun applyGravityForEdge(edge: CameraEdge) {
@@ -454,22 +497,32 @@ class LockscreenFaceAuthService :
         }
     }
 
-    private fun showWaterdropNotch() {
-        removeNotchOverlay()
+    private fun showWaterdropNotch(): Long {
+        removeNotchOverlay(activeNotchToken)
+        val token = notchTokenGen.incrementAndGet()
+        activeNotchToken = token
         try {
             val edge = getCameraEdgeForRotation(getCurrentDisplayRotation())
             applyGravityForEdge(edge)
 
-            val view = LiquidWaterdropFaceIdCapsuleView(this, edge)
+            val smartPrefs = getSharedPreferences(SmartFaceEngine.PREFS_NAME, Context.MODE_PRIVATE)
+            val speedMode = smartPrefs.getInt(SmartFaceEngine.KEY_CAPSULE_SPEED, SmartFaceEngine.CAPSULE_SPEED_GRACEFUL)
+
+            val view = LiquidWaterdropFaceIdCapsuleView(this, edge, speedMode)
             notchView = view
             windowManager?.addView(view, notchParams)
             notchAdded = true
             view.pullFromBezelSpring()
         } catch (_: Exception) {
         }
+        return token
     }
 
-    private fun removeNotchOverlay() {
+    private fun removeNotchOverlay(expectedToken: Long) {
+        if (expectedToken != 0L && expectedToken != activeNotchToken) {
+            // Stale retract callback from a previous session — do NOT remove the new session's capsule!
+            return
+        }
         if (notchAdded) {
             try {
                 notchView?.stopAllPhysics()
@@ -508,29 +561,35 @@ class LockscreenFaceAuthService :
         }
     }
 
+    /**
+     * Strict pitch-darkness evaluator (NEVER triggers in lit or dim-lit rooms!):
+     * 1. Waits >= 650ms AND >= 4 real camera frames so Auto-Exposure has completely settled.
+     * 2. Hard-blocks if ambient light sensor reports >= 5.0 lux.
+     * 3. Requires BOTH mean frame luma < 28 AND 85th-percentile bright luma < 48
+     *    sustained across 3 consecutive timer ticks (540ms) before latching on.
+     */
     private fun evaluateNightFillLightNeed() {
         if (!active || fillLightLatchedOn) return
-        if (System.currentTimeMillis() - showStartTimeMs < 260L) return
+        if (System.currentTimeMillis() - showStartTimeMs < 650L) return
+        if (SmartFaceEngine.sessionFrameCount < 4) return
 
         val smartPrefs = getSharedPreferences(SmartFaceEngine.PREFS_NAME, Context.MODE_PRIVATE)
         if (!smartPrefs.getBoolean(SmartFaceEngine.KEY_NIGHT_LIGHT, true)) return
 
-        val camLuma = SmartFaceEngine.lastFrameLuma
-        if (camLuma < 0f) return
-
-        if (camLuma > 58f) {
+        // Hard block if physical light sensor sees room light (>= 5 lux)
+        if (lightSensor != null && latestLuxReading >= 5.0f) {
             darkConfirmTicks = 0
             return
         }
 
-        if (lightSensor != null && latestLuxReading > 8.0f) {
-            darkConfirmTicks = 0
-            return
-        }
+        val meanLuma = SmartFaceEngine.lastFrameLuma
+        val p85Luma = SmartFaceEngine.lastFrameP85Luma
+        if (meanLuma < 0f || p85Luma < 0f) return
 
-        if (camLuma < 44f) {
+        // In any lit room, either mean luma >= 28 or the bright 15% of the scene (p85) >= 48
+        if (meanLuma < 28f && p85Luma < 48f) {
             darkConfirmTicks++
-            if (darkConfirmTicks >= 2) {
+            if (darkConfirmTicks >= 3) {
                 fillLightLatchedOn = true
                 showSmoothNightFillLight()
             }
@@ -621,9 +680,15 @@ class LockscreenFaceAuthService :
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
-        if (!active || event?.sensor?.type != Sensor.TYPE_LIGHT) return
-        latestLuxReading = event.values.firstOrNull() ?: -1f
-        evaluateNightFillLightNeed()
+        val sensorType = event?.sensor?.type ?: return
+        if (sensorType == Sensor.TYPE_LIGHT) {
+            latestLuxReading = event.values.firstOrNull() ?: -1f
+            // Never increment darkConfirmTicks directly from rapid sensor events!
+        } else if (sensorType == Sensor.TYPE_PROXIMITY) {
+            val dist = event.values.firstOrNull() ?: return
+            val maxRange = event.sensor.maximumRange
+            isProximityNear = dist < min(maxRange, 3.0f)
+        }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -671,12 +736,13 @@ class LockscreenFaceAuthService :
             hideFillLightPanel(animated = true)
             active = false
 
+            val token = activeNotchToken
             if (notchAdded && notchView != null) {
-                notchView?.morphSphereToUnlockedWhitePadlockAndRetract {
-                    removeNotchOverlay()
+                notchView?.morphGlyphToUnlockedPadlockAndRetract {
+                    removeNotchOverlay(token)
                 }
             } else {
-                removeNotchOverlay()
+                removeNotchOverlay(token)
             }
         }
     }
@@ -691,9 +757,6 @@ class LockscreenFaceAuthService :
         TOP, BOTTOM, LEFT, RIGHT
     }
 
-    /**
-     * Zero-allocation soft radial night fill-light panel (caches RadialGradient on size change).
-     */
     private class NightFillLightPanelView(ctx: Context) : View(ctx) {
         private val panelPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
@@ -722,13 +785,13 @@ class LockscreenFaceAuthService :
     }
 
     /**
-     * 240Hz Sub-Stepped Symplectic Spring-Damper (velocity-preserving, frame-rate independent).
+     * 480Hz Sub-Stepped Symplectic Spring-Damper for 260fps-grade liquid motion.
      */
     private class SpringDamper(
         var value: Float = 0f,
         var target: Float = 0f,
-        var stiffness: Float = 280f,
-        var damping: Float = 24f
+        var stiffness: Float = 96f,
+        var damping: Float = 15.2f
     ) {
         var velocity: Float = 0f
 
@@ -742,29 +805,28 @@ class LockscreenFaceAuthService :
             velocity += (force + damper) * dt
             value += velocity * dt
         }
-
-        fun isSettled(epsPos: Float = 0.0015f, epsVel: Float = 0.004f): Boolean {
-            return abs(value - target) < epsPos && abs(velocity) < epsVel
-        }
     }
 
     /**
-     * Ultra-fluid 120fps Choreographer-driven Liquid Waterdrop Face ID Bezel Capsule:
-     * - Zero per-frame heap allocations (all Path/RectF/Paint/projection arrays pre-allocated)
-     * - 240Hz sub-stepped coupled spring physics synced directly to hardware VSync
+     * Ultra-Fluid 260fps-Feel Liquid Waterdrop Face ID Bezel Capsule:
+     * - 480Hz sub-stepped coupled spring physics synced to hardware VSync (Choreographer)
+     * - Graceful, deliberate liquid emergence so you clearly watch the droplet swell & pull out of the bezel
      * - C2-continuous organic liquid waterdrop geometry fused -4px into the screen bezel
-     * - Viscous neck-stretching & volume-preserving bloom as it pulls from and retracts into the edge
-     * - True 3D perspective wireframe Face ID sphere with back-face depth dimming & curved scan ring
-     * - Seamless liquid morph into a sculpted monochrome Apple padlock with spring-overshoot shackle
+     * - Modern, ALIVE monochrome Apple Face ID Living Glyph (blinking eyes, organic gaze sway, responsive smile,
+     *   silky luminous orbital wave) — zero robotic wireframe!
+     * - Seamless elastic morph into a sculpted minimalist white padlock on unlock/reject
      */
-    private class LiquidWaterdropFaceIdCapsuleView(ctx: Context, private var edge: CameraEdge) :
-        View(ctx), Choreographer.FrameCallback {
+    private class LiquidWaterdropFaceIdCapsuleView(
+        ctx: Context,
+        private var edge: CameraEdge,
+        private val speedMode: Int
+    ) : View(ctx), Choreographer.FrameCallback {
 
         private val density = ctx.resources.displayMetrics.density
-        private val baseSpanPx = (184f * density).toInt()
-        private val baseDepthPx = (54f * density).toInt()
+        private val baseSpanPx = (196f * density).toInt()
+        private val baseDepthPx = (58f * density).toInt()
 
-        // Pre-allocated Paints (zero allocation in onDraw)
+        // Pre-allocated Paints (ZERO heap allocations inside onDraw)
         private val amoledBlackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.BLACK
             style = Paint.Style.FILL
@@ -774,20 +836,17 @@ class LockscreenFaceAuthService :
             style = Paint.Style.STROKE
             strokeWidth = 1.05f * density
         }
-        private val innerSheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeWidth = 1.4f * density
-        }
-        private val sphereStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private val glyphStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
         }
-        private val scanGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private val glyphFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        private val orbitalRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
         }
@@ -811,26 +870,41 @@ class LockscreenFaceAuthService :
             strokeWidth = 1.6f * density
         }
 
-        // Pre-allocated Geometry Objects
+        // Pre-allocated Geometry & Shader Matrix
         private val dropletPath = Path()
         private val shacklePath = Path()
         private val tempRect = RectF()
         private val tempPath = Path()
+        private val sweepMatrix = Matrix()
+        private val orbitalSweep = SweepGradient(
+            0f, 0f,
+            intArrayOf(
+                Color.argb(0, 255, 255, 255),
+                Color.argb(30, 255, 255, 255),
+                Color.argb(150, 255, 255, 255),
+                Color.argb(255, 255, 255, 255),
+                Color.argb(0, 255, 255, 255)
+            ),
+            floatArrayOf(0.0f, 0.35f, 0.72f, 0.92f, 1.0f)
+        )
 
-        // Coupled Multi-DOF Spring System
-        private val pullSpring = SpringDamper(value = 0f, target = 0f, stiffness = 275f, damping = 20.5f)
-        private val neckStretchSpring = SpringDamper(value = 0f, target = 0f, stiffness = 320f, damping = 18f)
-        private val engageSpring = SpringDamper(value = 0f, target = 0f, stiffness = 170f, damping = 20f)
-        private val glideSpring = SpringDamper(value = 0f, target = 0f, stiffness = 340f, damping = 15.5f)
-        private val morphSpring = SpringDamper(value = 0f, target = 0f, stiffness = 260f, damping = 21f)
-        private val shackleSpring = SpringDamper(value = 0f, target = 0f, stiffness = 330f, damping = 16.5f)
-        private val iconScaleSpring = SpringDamper(value = 1f, target = 1f, stiffness = 360f, damping = 18f)
-        private val haloSpring = SpringDamper(value = 0f, target = 0f, stiffness = 180f, damping = 22f)
+        // Coupled Multi-DOF Spring System (tuned for velvety, clearly visible liquid emergence!)
+        private val pullSpring = SpringDamper(value = 0f, target = 0f, stiffness = 86f, damping = 14.5f)
+        private val neckStretchSpring = SpringDamper(value = 0f, target = 0f, stiffness = 135f, damping = 14.0f)
+        private val engageSpring = SpringDamper(value = 0f, target = 0f, stiffness = 115f, damping = 17.0f)
+        private val glideSpring = SpringDamper(value = 0f, target = 0f, stiffness = 240f, damping = 14.0f)
+        private val morphSpring = SpringDamper(value = 0f, target = 0f, stiffness = 170f, damping = 18.0f)
+        private val shackleSpring = SpringDamper(value = 0f, target = 0f, stiffness = 250f, damping = 14.5f)
+        private val iconScaleSpring = SpringDamper(value = 0.78f, target = 1f, stiffness = 190f, damping = 16.5f)
+        private val haloSpring = SpringDamper(value = 0f, target = 0f, stiffness = 135f, damping = 19.0f)
+        private val gazeXSpring = SpringDamper(value = 0f, target = 0f, stiffness = 90f, damping = 14f)
+        private val gazeYSpring = SpringDamper(value = 0f, target = 0f, stiffness = 90f, damping = 14f)
 
-        // Continuous simulation state
+        // Continuous organic life simulation
         private var simTimeSec = 0f
-        private var sphereYaw = 0f
-        private var scanWavePhase = 0f
+        private var orbitalAngleDeg = 0f
+        private var blinkCycleTimer = 1.15f
+        private var blinkOpenness = 1f // 1 = open, 0.12 = blinked
         private var lastFrameNanos = 0L
         private var choreographerRunning = false
 
@@ -841,11 +915,12 @@ class LockscreenFaceAuthService :
         private var isRetracting = false
         private var retractDoneCallback: (() -> Unit)? = null
         private var rejectStageTimer = 0f
-        private var rejectSubStage = 0 // 0=none, 1=morph->lock, 2=attempt_open, 3=snap_closed, 4=morph_back
+        private var rejectSubStage = 0
         private var unlockRetractTimer = -1f
 
         init {
             setLayerType(LAYER_TYPE_HARDWARE, null)
+            orbitalRingPaint.shader = orbitalSweep
             startChoreographer()
         }
 
@@ -883,6 +958,10 @@ class LockscreenFaceAuthService :
             stopAllPhysics()
         }
 
+        /**
+         * Deliberate, velvety liquid emergence from the screen bezel:
+         * Zero sudden snap — you visibly watch the surface tension swell, stretch, and bloom!
+         */
         fun pullFromBezelSpring() {
             isRetracting = false
             isUnlockedState = false
@@ -890,15 +969,30 @@ class LockscreenFaceAuthService :
             rejectSubStage = 0
             unlockRetractTimer = -1f
 
-            pullSpring.stiffness = 275f
-            pullSpring.damping = 19.5f
+            when (speedMode) {
+                SmartFaceEngine.CAPSULE_SPEED_CINEMATIC -> {
+                    pullSpring.stiffness = 56f
+                    pullSpring.damping = 11.8f
+                    pullSpring.impulse(0.22f)
+                }
+                SmartFaceEngine.CAPSULE_SPEED_SNAPPY -> {
+                    pullSpring.stiffness = 148f
+                    pullSpring.damping = 18.2f
+                    pullSpring.impulse(0.65f)
+                }
+                else -> {
+                    // Graceful (default): visibly smooth ~600ms liquid waterdrop pull with juicy organic bloom
+                    pullSpring.stiffness = 86f
+                    pullSpring.damping = 14.2f
+                    pullSpring.impulse(0.35f)
+                }
+            }
             pullSpring.target = 1f
-            pullSpring.impulse(2.8f) // Initial liquid launch velocity from bezel
 
             neckStretchSpring.target = 0f
-            neckStretchSpring.impulse(3.6f) // Viscous liquid neck stretch on launch
+            neckStretchSpring.impulse(1.65f)
 
-            iconScaleSpring.value = 0.65f
+            iconScaleSpring.value = 0.62f
             iconScaleSpring.target = 1f
             startChoreographer()
         }
@@ -908,14 +1002,14 @@ class LockscreenFaceAuthService :
             val wasEngaged = faceEngaged
             faceEngaged = engaged
             confidenceLevel = confidence.coerceIn(0f, 1f)
-            engageSpring.target = if (engaged) (0.55f + 0.45f * confidenceLevel) else 0f
+            engageSpring.target = if (engaged) (0.50f + 0.50f * confidenceLevel) else 0f
             if (engaged && !wasEngaged) {
-                iconScaleSpring.impulse(0.9f)
-                neckStretchSpring.impulse(0.8f)
+                iconScaleSpring.impulse(0.65f)
+                neckStretchSpring.impulse(0.55f)
             }
         }
 
-        fun morphSphereToUnlockedWhitePadlockAndRetract(onDone: () -> Unit) {
+        fun morphGlyphToUnlockedPadlockAndRetract(onDone: () -> Unit) {
             if (isUnlockedState) return
             isUnlockedState = true
             isRejectAnimRunning = false
@@ -923,25 +1017,25 @@ class LockscreenFaceAuthService :
             retractDoneCallback = onDone
 
             glideSpring.target = 0f
-            morphSpring.stiffness = 290f
-            morphSpring.damping = 21f
+            morphSpring.stiffness = 195f
+            morphSpring.damping = 18.5f
             morphSpring.target = 1f
 
-            // Joyful liquid pop + shackle lift with crisp spring overshoot
-            shackleSpring.stiffness = 340f
-            shackleSpring.damping = 15.5f
+            // Joyous elastic padlock shackle lift & open swing
+            shackleSpring.stiffness = 260f
+            shackleSpring.damping = 13.8f
             shackleSpring.target = 1f
-            shackleSpring.impulse(1.8f)
+            shackleSpring.impulse(1.55f)
 
-            iconScaleSpring.impulse(2.2f)
-            neckStretchSpring.impulse(1.9f)
-            engageSpring.target = 1.15f
+            iconScaleSpring.impulse(1.7f)
+            neckStretchSpring.impulse(1.35f)
+            engageSpring.target = 1.12f
 
             haloSpring.value = 0f
             haloSpring.target = 1f
-            haloSpring.impulse(2.4f)
+            haloSpring.impulse(1.8f)
 
-            unlockRetractTimer = 0.66f // Hold open padlock long enough to admire before liquid retract
+            unlockRetractTimer = 0.72f
         }
 
         fun triggerRefinedWhiteLockRejectOnce() {
@@ -950,11 +1044,11 @@ class LockscreenFaceAuthService :
             rejectSubStage = 1
             rejectStageTimer = 0f
 
-            morphSpring.stiffness = 300f
-            morphSpring.damping = 23f
+            morphSpring.stiffness = 210f
+            morphSpring.damping = 19.5f
             morphSpring.target = 1f
             shackleSpring.target = 0f
-            iconScaleSpring.impulse(0.8f)
+            iconScaleSpring.impulse(0.65f)
         }
 
         fun retractIntoBezel(onDone: () -> Unit) {
@@ -962,12 +1056,25 @@ class LockscreenFaceAuthService :
             isRetracting = true
             unlockRetractTimer = -1f
 
-            pullSpring.stiffness = 360f
-            pullSpring.damping = 30f
+            when (speedMode) {
+                SmartFaceEngine.CAPSULE_SPEED_CINEMATIC -> {
+                    pullSpring.stiffness = 82f
+                    pullSpring.damping = 16.5f
+                    pullSpring.impulse(-0.6f)
+                }
+                SmartFaceEngine.CAPSULE_SPEED_SNAPPY -> {
+                    pullSpring.stiffness = 210f
+                    pullSpring.damping = 24f
+                    pullSpring.impulse(-1.4f)
+                }
+                else -> {
+                    pullSpring.stiffness = 122f
+                    pullSpring.damping = 20.5f
+                    pullSpring.impulse(-0.85f)
+                }
+            }
             pullSpring.target = 0f
-            pullSpring.impulse(-2.2f) // Suction pull back into screen bezel
-
-            neckStretchSpring.impulse(-2.8f) // Surface-tension recoil
+            neckStretchSpring.impulse(-1.45f)
             engageSpring.target = 0f
         }
 
@@ -977,12 +1084,12 @@ class LockscreenFaceAuthService :
             val rawDt = if (lastFrameNanos == 0L) {
                 1f / 120f
             } else {
-                ((frameTimeNanos - lastFrameNanos) * 1e-9f).coerceIn(0.001f, 0.045f)
+                ((frameTimeNanos - lastFrameNanos) * 1e-9f).coerceIn(0.0008f, 0.045f)
             }
             lastFrameNanos = frameTimeNanos
 
-            // Fixed 240Hz physics sub-stepping for razor-sharp, frame-rate-independent 120fps+ fluidity
-            val maxSubStep = 1f / 240f
+            // 480Hz sub-stepped physics integration for butter-smooth 260fps-grade fluidity
+            val maxSubStep = 1f / 480f
             var remaining = rawDt
             while (remaining > 0f) {
                 val stepDt = min(remaining, maxSubStep)
@@ -992,8 +1099,7 @@ class LockscreenFaceAuthService :
 
             invalidate()
 
-            // Finish cleanly once fully swallowed back into the bezel
-            if (isRetracting && pullSpring.value <= 0.006f && abs(pullSpring.velocity) < 0.06f) {
+            if (isRetracting && pullSpring.value <= 0.005f && abs(pullSpring.velocity) < 0.05f) {
                 val cb = retractDoneCallback
                 stopAllPhysics()
                 cb?.invoke()
@@ -1006,14 +1112,34 @@ class LockscreenFaceAuthService :
         private fun stepPhysics(dt: Float) {
             simTimeSec += dt
 
-            // Speed up 3D sphere rotation & biometric scan wave smoothly as face locks on
             val engage = engageSpring.value.coerceIn(0f, 1.2f)
-            val rotSpeed = 1.65f + 1.35f * engage
-            val scanSpeed = 3.1f + 1.9f * engage
-            sphereYaw = (sphereYaw + rotSpeed * dt) % (2f * PI.toFloat())
-            scanWavePhase = (scanWavePhase + scanSpeed * dt) % (2f * PI.toFloat())
+            // Silky luminous orbital ring rotation (accelerates gracefully when face locks on)
+            val rotDegPerSec = 145f + 165f * engage
+            orbitalAngleDeg = (orbitalAngleDeg + rotDegPerSec * dt) % 360f
 
-            // Unlock -> hold -> retract state machine
+            // Organic living eye blink every ~2.5s (quick natural close, soft open)
+            blinkCycleTimer -= dt
+            if (blinkCycleTimer <= 0f) {
+                blinkCycleTimer = 2.55f
+            }
+            blinkOpenness = if (blinkCycleTimer > 2.38f) {
+                val p = (2.55f - blinkCycleTimer) / 0.17f // 0..1 blink window
+                val closeWave = sin(p * PI.toFloat()).pow(1.4f)
+                (1f - 0.86f * closeWave).coerceIn(0.14f, 1f)
+            } else {
+                1f
+            }
+
+            // Organic living gaze micro-sway (centers attentively when face is engaged!)
+            if (faceEngaged || isUnlockedState) {
+                gazeXSpring.target = 0f
+                gazeYSpring.target = 0f
+            } else {
+                gazeXSpring.target = (sin(simTimeSec * 1.45f) * 0.72f + sin(simTimeSec * 2.3f) * 0.28f) * 1.6f * density
+                gazeYSpring.target = (cos(simTimeSec * 1.15f) * 0.85f) * 0.95f * density
+            }
+
+            // Unlock hold -> graceful retract
             if (isUnlockedState && !isRetracting && unlockRetractTimer > 0f) {
                 unlockRetractTimer -= dt
                 if (unlockRetractTimer <= 0f) {
@@ -1027,35 +1153,29 @@ class LockscreenFaceAuthService :
                 rejectStageTimer += dt
                 when (rejectSubStage) {
                     1 -> {
-                        // Morph sphere -> padlock
-                        if (rejectStageTimer >= 0.16f) {
+                        if (rejectStageTimer >= 0.20f) {
                             rejectSubStage = 2
                             rejectStageTimer = 0f
-                            // Shackle tries to lift ~28% against lock tension
-                            shackleSpring.stiffness = 260f
-                            shackleSpring.damping = 18f
+                            shackleSpring.stiffness = 220f
+                            shackleSpring.damping = 16.5f
                             shackleSpring.target = 0.28f
-                            shackleSpring.impulse(1.1f)
+                            shackleSpring.impulse(0.95f)
                         }
                     }
                     2 -> {
-                        // Mechanical catch -> snap shut with damped bezel-parallel liquid wobble
-                        if (rejectStageTimer >= 0.20f) {
+                        if (rejectStageTimer >= 0.22f) {
                             rejectSubStage = 3
                             rejectStageTimer = 0f
-                            shackleSpring.stiffness = 520f
-                            shackleSpring.damping = 20f
+                            shackleSpring.stiffness = 460f
+                            shackleSpring.damping = 18.5f
                             shackleSpring.target = 0f
-                            shackleSpring.impulse(-2.8f)
-
-                            // Gentle bezel-parallel liquid recoil (never breaks bezel seal!)
-                            glideSpring.impulse(5.8f * density)
-                            iconScaleSpring.impulse(-1.4f)
+                            shackleSpring.impulse(-2.5f)
+                            glideSpring.impulse(5.4f * density)
+                            iconScaleSpring.impulse(-1.2f)
                         }
                     }
                     3 -> {
-                        // Hold briefly then fluidly morph back into 3D scanning sphere
-                        if (rejectStageTimer >= 0.34f) {
+                        if (rejectStageTimer >= 0.38f) {
                             rejectSubStage = 4
                             rejectStageTimer = 0f
                             morphSpring.target = 0f
@@ -1063,7 +1183,7 @@ class LockscreenFaceAuthService :
                         }
                     }
                     4 -> {
-                        if (rejectStageTimer >= 0.24f && morphSpring.value < 0.04f) {
+                        if (rejectStageTimer >= 0.28f && morphSpring.value < 0.04f) {
                             isRejectAnimRunning = false
                             rejectSubStage = 0
                         }
@@ -1071,8 +1191,8 @@ class LockscreenFaceAuthService :
                 }
             }
 
-            // Couple droplet velocity gently into liquid neck tension
-            val velocityStretch = (pullSpring.velocity * 0.045f).coerceIn(-0.22f, 0.26f)
+            // Couple droplet velocity directly into liquid surface-tension neck elasticity
+            val velocityStretch = (pullSpring.velocity * 0.085f).coerceIn(-0.24f, 0.28f)
             neckStretchSpring.target = velocityStretch
 
             pullSpring.step(dt)
@@ -1083,37 +1203,43 @@ class LockscreenFaceAuthService :
             shackleSpring.step(dt)
             iconScaleSpring.step(dt)
             haloSpring.step(dt)
+            gazeXSpring.step(dt)
+            gazeYSpring.step(dt)
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val pull = pullSpring.value.coerceIn(0f, 1.18f)
-            if (pull <= 0.008f) return
+            if (pull <= 0.005f) return
 
             val w = width.toFloat()
             val h = height.toFloat()
 
-            // Subtle organic liquid breathing + engagement bloom
-            val breathWave = sin(simTimeSec * 2.5f)
+            // Organic liquid breathing + engagement bloom
+            val breathWave = sin(simTimeSec * 2.2f)
             val engage = engageSpring.value.coerceIn(0f, 1.2f)
-            val stretch = neckStretchSpring.value.coerceIn(-0.25f, 0.30f)
+            val stretch = neckStretchSpring.value.coerceIn(-0.26f, 0.30f)
 
-            val depthBreath = 1f + 0.015f * breathWave + 0.045f * engage + stretch * 0.14f
-            val spanBreath = 1f + 0.010f * breathWave + 0.055f * engage - stretch * 0.08f
+            // Smooth surface-tension easing curve at the bezel meniscus for luxurious emergence
+            val meniscus = pull.coerceIn(0f, 1f)
+            val smoothPull = if (pull <= 1f) (meniscus * meniscus * (3f - 2f * meniscus) * 0.35f + pull * 0.65f) else pull
+
+            val depthBreath = 1f + 0.016f * breathWave + 0.042f * engage + stretch * 0.16f
+            val spanBreath = 1f + 0.012f * breathWave + 0.055f * engage - stretch * 0.09f
 
             val isHorizontalEdge = (edge == CameraEdge.TOP || edge == CameraEdge.BOTTOM)
             val viewDepth = if (isHorizontalEdge) h else w
             val viewSpan = if (isHorizontalEdge) w else h
 
             val maxDepth = viewDepth * 0.90f
-            val depth = (maxDepth * 0.84f * pull * depthBreath).coerceIn(0f, maxDepth)
-            val halfSpan = ((viewSpan * (0.58f + 0.34f * pull.coerceAtMost(1.06f)) * spanBreath) * 0.48f)
+            val depth = (maxDepth * 0.84f * smoothPull * depthBreath).coerceIn(0f, maxDepth)
+            val halfSpan = ((viewSpan * (0.52f + 0.40f * smoothPull.coerceAtMost(1.06f)) * spanBreath) * 0.48f)
                 .coerceIn(10f * density, viewSpan * 0.49f)
 
-            // Liquid neck tension factor: narrower neck while pulling out, fuller dome when settled
-            val neckPinch = (0.20f + 0.06f * stretch.coerceIn(-0.2f, 0.25f)).coerceIn(0.16f, 0.28f)
-            val domeShoulder = (0.27f - 0.04f * stretch.coerceIn(-0.2f, 0.25f)).coerceIn(0.22f, 0.31f)
-            val glide = glideSpring.value.coerceIn(-5.5f * density, 5.5f * density)
+            // Liquid neck tension: pulls out as a silky stretched teardrop neck, then blooms organically
+            val neckPinch = (0.19f + 0.07f * stretch.coerceIn(-0.2f, 0.28f)).coerceIn(0.15f, 0.29f)
+            val domeShoulder = (0.28f - 0.05f * stretch.coerceIn(-0.2f, 0.28f)).coerceIn(0.22f, 0.32f)
+            val glide = glideSpring.value.coerceIn(-5.8f * density, 5.8f * density)
 
             buildLiquidDropletPath(w, h, depth, halfSpan, neckPinch, domeShoulder, glide)
 
@@ -1121,12 +1247,12 @@ class LockscreenFaceAuthService :
             canvas.drawPath(dropletPath, amoledBlackPaint)
 
             // 2. Whisper-thin liquid-glass monochrome specular rim
-            val rimAlpha = ((26f + 16f * breathWave + 14f * engage) * pull.coerceIn(0f, 1f)).toInt().coerceIn(0, 68)
+            val rimAlpha = ((24f + 16f * breathWave + 16f * engage) * pull.coerceIn(0f, 1f)).toInt().coerceIn(0, 66)
             specularRimPaint.alpha = rimAlpha
             canvas.drawPath(dropletPath, specularRimPaint)
 
-            // Compute optical icon center inside the droplet dome
-            val iconOffsetFromEdge = depth * 0.47f
+            // Optical center inside the liquid droplet dome
+            val iconOffsetFromEdge = depth * 0.48f
             val iconCx: Float
             val iconCy: Float
             when (edge) {
@@ -1148,18 +1274,14 @@ class LockscreenFaceAuthService :
                 }
             }
 
-            // 3. Draw 3D Face ID Sphere <-> Sculpted White Padlock inside the droplet
-            if (pull > 0.28f) {
-                val contentAlpha = (((pull - 0.28f) / 0.58f).coerceIn(0f, 1f) * 255f).toInt()
-                val baseIconSize = 22.5f * density * iconScaleSpring.value.coerceIn(0.65f, 1.25f)
-                drawMonochromeBiometricSymbol(canvas, iconCx, iconCy, baseIconSize, contentAlpha, engage)
+            // 3. Draw Living Apple Face ID Glyph <-> Sculpted Monochrome Padlock
+            if (pull > 0.24f) {
+                val contentAlpha = (((pull - 0.24f) / 0.58f).coerceIn(0f, 1f) * 255f).toInt()
+                val baseIconSize = 23.5f * density * iconScaleSpring.value.coerceIn(0.60f, 1.25f)
+                drawLivingFaceIdToPadlockMorph(canvas, iconCx, iconCy, baseIconSize, contentAlpha, engage)
             }
         }
 
-        /**
-         * Builds a C2-continuous organic liquid waterdrop path anchored -4px behind the bezel edge,
-         * with viscous root fillets and a smooth, tension-responsive rounded droplet dome.
-         */
         private fun buildLiquidDropletPath(
             w: Float,
             h: Float,
@@ -1181,16 +1303,8 @@ class LockscreenFaceAuthService :
                     val yBase = -anchorPad
                     val yTip = depth
                     dropletPath.moveTo(x0, yBase)
-                    dropletPath.cubicTo(
-                        x0 + span * neckPinch, yBase,
-                        x0 + span * domeShoulder, yTip,
-                        cx, yTip
-                    )
-                    dropletPath.cubicTo(
-                        x1 - span * domeShoulder, yTip,
-                        x1 - span * neckPinch, yBase,
-                        x1, yBase
-                    )
+                    dropletPath.cubicTo(x0 + span * neckPinch, yBase, x0 + span * domeShoulder, yTip, cx, yTip)
+                    dropletPath.cubicTo(x1 - span * domeShoulder, yTip, x1 - span * neckPinch, yBase, x1, yBase)
                     dropletPath.close()
                 }
                 CameraEdge.BOTTOM -> {
@@ -1200,16 +1314,8 @@ class LockscreenFaceAuthService :
                     val yBase = h + anchorPad
                     val yTip = h - depth
                     dropletPath.moveTo(x0, yBase)
-                    dropletPath.cubicTo(
-                        x0 + span * neckPinch, yBase,
-                        x0 + span * domeShoulder, yTip,
-                        cx, yTip
-                    )
-                    dropletPath.cubicTo(
-                        x1 - span * domeShoulder, yTip,
-                        x1 - span * neckPinch, yBase,
-                        x1, yBase
-                    )
+                    dropletPath.cubicTo(x0 + span * neckPinch, yBase, x0 + span * domeShoulder, yTip, cx, yTip)
+                    dropletPath.cubicTo(x1 - span * domeShoulder, yTip, x1 - span * neckPinch, yBase, x1, yBase)
                     dropletPath.close()
                 }
                 CameraEdge.RIGHT -> {
@@ -1219,16 +1325,8 @@ class LockscreenFaceAuthService :
                     val xBase = w + anchorPad
                     val xTip = w - depth
                     dropletPath.moveTo(xBase, y0)
-                    dropletPath.cubicTo(
-                        xBase, y0 + span * neckPinch,
-                        xTip, y0 + span * domeShoulder,
-                        xTip, cy
-                    )
-                    dropletPath.cubicTo(
-                        xTip, y1 - span * domeShoulder,
-                        xBase, y1 - span * neckPinch,
-                        xBase, y1
-                    )
+                    dropletPath.cubicTo(xBase, y0 + span * neckPinch, xTip, y0 + span * domeShoulder, xTip, cy)
+                    dropletPath.cubicTo(xTip, y1 - span * domeShoulder, xBase, y1 - span * neckPinch, xBase, y1)
                     dropletPath.close()
                 }
                 CameraEdge.LEFT -> {
@@ -1238,26 +1336,18 @@ class LockscreenFaceAuthService :
                     val xBase = -anchorPad
                     val xTip = depth
                     dropletPath.moveTo(xBase, y0)
-                    dropletPath.cubicTo(
-                        xBase, y0 + span * neckPinch,
-                        xTip, y0 + span * domeShoulder,
-                        xTip, cy
-                    )
-                    dropletPath.cubicTo(
-                        xTip, y1 - span * domeShoulder,
-                        xBase, y1 - span * neckPinch,
-                        xBase, y1
-                    )
+                    dropletPath.cubicTo(xBase, y0 + span * neckPinch, xTip, y0 + span * domeShoulder, xTip, cy)
+                    dropletPath.cubicTo(xTip, y1 - span * domeShoulder, xBase, y1 - span * neckPinch, xBase, y1)
                     dropletPath.close()
                 }
             }
         }
 
         /**
-         * Renders the monochrome white 3D Face ID wireframe sphere (with true perspective & depth dimming)
-         * morphing fluidly into the sculpted Apple-style white padlock.
+         * Modern, Alive Apple Face ID Living Glyph + Liquid Orbital Light Aura
+         * morphing fluidly into the sculpted monochrome white Apple Padlock.
          */
-        private fun drawMonochromeBiometricSymbol(
+        private fun drawLivingFaceIdToPadlockMorph(
             canvas: Canvas,
             cx: Float,
             cy: Float,
@@ -1268,94 +1358,83 @@ class LockscreenFaceAuthService :
             val m = morphSpring.value.coerceIn(0f, 1.06f)
             val mClamped = m.coerceIn(0f, 1f)
 
-            // Subtle celebratory monochrome expanding halo on unlock
+            // Celebratory subtle expanding white halo on unlock
             val haloP = haloSpring.value.coerceIn(0f, 1.1f)
             if (isUnlockedState && haloP > 0.02f && haloP < 1.05f) {
-                val haloAlpha = ((1f - haloP).coerceIn(0f, 1f) * 0.55f * alpha).toInt()
-                val haloR = size * (0.42f + 0.45f * haloP)
+                val haloAlpha = ((1f - haloP).coerceIn(0f, 1f) * 0.58f * alpha).toInt()
+                val haloR = size * (0.44f + 0.48f * haloP)
                 haloPaint.alpha = haloAlpha
                 canvas.drawCircle(cx, cy, haloR, haloPaint)
             }
 
-            // PART 1: True 3D Perspective Wireframe Sphere + Curved Volumetric Scan Wave
+            // PART 1: Living Apple Face ID Glyph + Liquid Orbital Light Wave
             if (mClamped < 0.97f) {
-                val sphereFade = (1f - mClamped).pow(1.25f)
-                val sphereAlpha = (sphereFade * alpha).toInt().coerceIn(0, 255)
-                val radius = (size * 0.49f) * (1f - 0.24f * mClamped) * (1f + 0.04f * engage)
-                val tiltRad = 0.24f + 0.06f * sin(simTimeSec * 1.4f) // Subtle 3D gimbal tilt
+                val glyphFade = (1f - mClamped).pow(1.25f)
+                val glyphAlpha = (glyphFade * alpha).toInt().coerceIn(0, 255)
+                val s = size * (1f - 0.22f * mClamped) * (1f + 0.04f * engage)
+                val half = s * 0.44f
 
-                // Soft Face Lock-on Corner Brackets when face is engaged
-                if (engage > 0.08f) {
-                    val bracketAlpha = (sphereAlpha * engage.coerceIn(0f, 1f) * 0.72f).toInt()
-                    val br = radius * (1.28f - 0.10f * engage.coerceIn(0f, 1f))
-                    val arm = radius * 0.30f
-                    sphereStrokePaint.strokeWidth = 1.35f * density
-                    sphereStrokePaint.alpha = bracketAlpha
-                    drawCornerBracket(canvas, cx - br, cy - br, arm, 1f, 1f)
-                    drawCornerBracket(canvas, cx + br, cy - br, arm, -1f, 1f)
-                    drawCornerBracket(canvas, cx - br, cy + br, arm, 1f, -1f)
-                    drawCornerBracket(canvas, cx + br, cy + br, arm, -1f, -1f)
-                }
+                // 1A. Silky Liquid-Light Orbital Aura surrounding the living Face ID glyph
+                val auraR = half * (1.30f - 0.06f * engage.coerceIn(0f, 1f))
+                sweepMatrix.reset()
+                sweepMatrix.postRotate(orbitalAngleDeg)
+                sweepMatrix.postTranslate(cx, cy)
+                orbitalSweep.setLocalMatrix(sweepMatrix)
+                orbitalRingPaint.strokeWidth = (1.35f + 0.55f * engage.coerceIn(0f, 1f)) * density
+                orbitalRingPaint.alpha = (glyphAlpha * (0.58f + 0.34f * engage.coerceIn(0f, 1f))).toInt().coerceIn(0, 255)
+                canvas.drawCircle(cx, cy, auraR, orbitalRingPaint)
 
-                // Crisp Outer Sphere Rim
-                sphereStrokePaint.strokeWidth = 1.55f * density
-                sphereStrokePaint.alpha = sphereAlpha
-                canvas.drawCircle(cx, cy, radius, sphereStrokePaint)
+                // 1B. Four Sleek Breathing Face ID Corner Brackets (tighten softly when face locks on)
+                val br = half * (1.03f - 0.05f * engage.coerceIn(0f, 1f) + 0.02f * sin(simTimeSec * 2.4f))
+                val arm = half * 0.46f
+                val cornerR = half * 0.26f
+                glyphStrokePaint.strokeWidth = 1.85f * density
+                glyphStrokePaint.alpha = glyphAlpha
 
-                // 3D Rotating Meridians (4 ellipses with back-face depth modulation)
-                for (k in 0 until 4) {
-                    val theta = sphereYaw + k * (PI.toFloat() / 4f)
-                    val cosT = cos(theta)
-                    val sinT = sin(theta)
-                    val rx = abs(cosT) * radius
-                    // Front-facing meridians are brighter and crisper than edge-on ones
-                    val depthFactor = 0.34f + 0.60f * abs(sinT)
-                    sphereStrokePaint.strokeWidth = (0.95f + 0.35f * abs(sinT)) * density
-                    sphereStrokePaint.alpha = (sphereAlpha * depthFactor).toInt().coerceIn(0, 255)
-                    tempRect.set(cx - rx, cy - radius, cx + rx, cy + radius)
-                    canvas.drawOval(tempRect, sphereStrokePaint)
-                }
+                drawSmoothBracket(canvas, cx - br, cy - br, arm, cornerR, 1f, 1f)
+                drawSmoothBracket(canvas, cx + br, cy - br, arm, cornerR, -1f, 1f)
+                drawSmoothBracket(canvas, cx - br, cy + br, arm, cornerR, 1f, -1f)
+                drawSmoothBracket(canvas, cx + br, cy + br, arm, cornerR, -1f, -1f)
 
-                // 3D Tilted Latitude Rings (Equator + Upper + Lower)
-                val sinTilt = sin(tiltRad)
-                val latLevels = floatArrayOf(-0.48f, 0f, 0.48f)
-                for (lat in latLevels) {
-                    val latY = cy + lat * radius
-                    val latRx = sqrt(max(0f, radius * radius - (lat * radius).pow(2)))
-                    val latRy = latRx * sinTilt
-                    val isEquator = (lat == 0f)
-                    sphereStrokePaint.strokeWidth = (if (isEquator) 1.15f else 0.95f) * density
+                // 1C. Living Expressive Face Features inside (subtle parallax gaze + natural eye blink + responsive smile)
+                val gx = gazeXSpring.value * (1f - 0.55f * engage.coerceIn(0f, 1f))
+                val gy = gazeYSpring.value * (1f - 0.55f * engage.coerceIn(0f, 1f))
+                val fcx = cx + gx
+                val fcy = cy + gy
 
-                    // Back half (dimmed for authentic 3D depth)
-                    sphereStrokePaint.alpha = (sphereAlpha * (if (isEquator) 0.28f else 0.22f)).toInt()
-                    tempRect.set(cx - latRx, latY - latRy, cx + latRx, latY + latRy)
-                    canvas.drawArc(tempRect, 180f, 180f, false, sphereStrokePaint)
+                // Living Pill Eyes (blink naturally & focus warmly when engaged)
+                val eyeOffsetX = half * 0.36f
+                val eyeY = fcy - half * 0.14f
+                val eyeHalfH = max(0.85f * density, half * 0.16f * blinkOpenness)
+                val eyeW = 1.85f * density
+                glyphFillPaint.alpha = glyphAlpha
 
-                    // Front half (crisp bright white)
-                    sphereStrokePaint.alpha = (sphereAlpha * (if (isEquator) 0.72f else 0.56f)).toInt()
-                    canvas.drawArc(tempRect, 0f, 180f, false, sphereStrokePaint)
-                }
+                tempRect.set(fcx - eyeOffsetX - eyeW * 0.5f, eyeY - eyeHalfH, fcx - eyeOffsetX + eyeW * 0.5f, eyeY + eyeHalfH)
+                canvas.drawRoundRect(tempRect, eyeW * 0.5f, eyeW * 0.5f, glyphFillPaint)
 
-                // Curved Volumetric Biometric Scan Wave sweeping along the 3D sphere's front contour
-                val scanNorm = sin(scanWavePhase) // -1 .. +1
-                val scanY = cy + scanNorm * (radius * 0.82f)
-                val scanRx = sqrt(max(0f, radius * radius - (scanY - cy).pow(2)))
-                val scanRy = scanRx * sinTilt * 1.15f
-                val pulse = 0.70f + 0.30f * abs(cos(scanWavePhase))
+                tempRect.set(fcx + eyeOffsetX - eyeW * 0.5f, eyeY - eyeHalfH, fcx + eyeOffsetX + eyeW * 0.5f, eyeY + eyeHalfH)
+                canvas.drawRoundRect(tempRect, eyeW * 0.5f, eyeW * 0.5f, glyphFillPaint)
 
-                // Soft glowing wake behind the scan ring
-                scanGlowPaint.strokeWidth = (3.6f + 1.2f * engage) * density
-                scanGlowPaint.alpha = (sphereAlpha * 0.24f * pulse).toInt().coerceIn(0, 255)
-                tempRect.set(cx - scanRx, scanY - scanRy, cx + scanRx, scanY + scanRy)
-                canvas.drawArc(tempRect, 0f, 180f, false, scanGlowPaint)
+                // Minimalist Curved Nose (smooth organic hook)
+                glyphStrokePaint.strokeWidth = 1.65f * density
+                tempPath.reset()
+                tempPath.moveTo(fcx + half * 0.02f, fcy - half * 0.14f)
+                tempPath.lineTo(fcx + half * 0.02f, fcy + half * 0.13f)
+                tempPath.quadTo(fcx + half * 0.02f, fcy + half * 0.21f, fcx - half * 0.09f, fcy + half * 0.20f)
+                canvas.drawPath(tempPath, glyphStrokePaint)
 
-                // Razor-crisp white core scan arc
-                scanGlowPaint.strokeWidth = (1.75f + 0.55f * engage) * density
-                scanGlowPaint.alpha = (sphereAlpha * (0.85f + 0.15f * pulse)).toInt().coerceIn(0, 255)
-                canvas.drawArc(tempRect, 0f, 180f, false, scanGlowPaint)
+                // Living Responsive Smile (gently lifts & widens when face is recognized!)
+                val smileLift = engage.coerceIn(0f, 1f) * (half * 0.06f)
+                val smileW = half * (0.40f + 0.06f * engage.coerceIn(0f, 1f))
+                val smileTop = fcy + half * 0.24f - smileLift
+                val smileBottom = fcy + half * 0.44f + smileLift * 0.4f
+                tempPath.reset()
+                tempPath.moveTo(fcx - smileW, smileTop)
+                tempPath.quadTo(fcx, smileBottom, fcx + smileW, smileTop)
+                canvas.drawPath(tempPath, glyphStrokePaint)
             }
 
-            // PART 2: Sculpted Apple Monochrome White Padlock
+            // PART 2: Sculpted Minimalist Monochrome Apple Padlock
             if (mClamped > 0.03f) {
                 val lockFade = mClamped.pow(0.85f)
                 val lockAlpha = (lockFade * alpha).toInt().coerceIn(0, 255)
@@ -1363,7 +1442,7 @@ class LockscreenFaceAuthService :
                 val bw = size * 0.65f * lockScale
                 val bh = size * 0.49f * lockScale
                 val bodyTop = cy - bh * 0.08f
-                val cornerR = 3.3f * density * lockScale
+                val cornerR = 3.5f * density * lockScale
 
                 // White Padlock Body
                 lockFillPaint.alpha = lockAlpha
@@ -1383,7 +1462,7 @@ class LockscreenFaceAuthService :
                 )
                 canvas.drawRoundRect(tempRect, holeR * 0.35f, holeR * 0.35f, lockHolePaint)
 
-                // Physically-driven Shackle (lifts & swings open on unlock, catches & bounces on reject)
+                // Physically-driven Shackle
                 val shackleProg = shackleSpring.value.coerceIn(-0.08f, 1.25f)
                 val shackleR = bw * 0.305f
                 val liftY = shackleProg * (bh * 0.46f)
@@ -1414,18 +1493,21 @@ class LockscreenFaceAuthService :
             }
         }
 
-        private fun drawCornerBracket(
+        private fun drawSmoothBracket(
             canvas: Canvas,
             x: Float,
             y: Float,
             arm: Float,
+            cornerR: Float,
             dirX: Float,
             dirY: Float
         ) {
             tempPath.reset()
             tempPath.moveTo(x + dirX * arm, y)
-            tempPath.quadTo(x, y, x, y + dirY * arm)
-            canvas.drawPath(tempPath, sphereStrokePaint)
+            tempPath.lineTo(x + dirX * cornerR, y)
+            tempPath.quadTo(x, y, x, y + dirY * cornerR)
+            tempPath.lineTo(x, y + dirY * arm)
+            canvas.drawPath(tempPath, glyphStrokePaint)
         }
     }
 

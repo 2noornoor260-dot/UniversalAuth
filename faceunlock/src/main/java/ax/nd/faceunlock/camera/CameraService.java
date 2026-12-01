@@ -31,7 +31,10 @@ public class CameraService {
         CameraHandlerThread cameraHandlerThread = new CameraHandlerThread();
         cameraHandlerThread.start();
         this.mServiceHandler = new Handler(cameraHandlerThread.getLooper(), message -> {
-            ((CameraCallable) message.obj).run();
+            try {
+                ((CameraCallable) message.obj).run();
+            } catch (Throwable ignored) {
+            }
             return true;
         });
     }
@@ -44,10 +47,12 @@ public class CameraService {
         getInstance().addCallable(new OpenCameraCallable(i, errorCallbackListener, cameraListener));
     }
 
+    /**
+     * Enqueues CloseCameraCallable WITHOUT wiping previously queued StopPreviewCallable
+     * or newly queued OpenCameraCallable on rapid lock/unlock cycles.
+     */
     public static void closeCamera(CameraListener cameraListener) {
-        CameraService instance = getInstance();
-        clearQueue();
-        instance.addCallable(new CloseCameraCallable(cameraListener));
+        getInstance().addCallable(new CloseCameraCallable(cameraListener));
     }
 
     public static void autoFocus(boolean z, FocusResultListener focusResultListener, CameraListener cameraListener) {

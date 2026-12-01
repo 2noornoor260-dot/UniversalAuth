@@ -219,7 +219,7 @@ public class CameraFaceEnrollController {
                         break;
                     case 2:
                         mCameraState = CameraState.CAMERA_PARAM_SET;
-                        mPreviewSize = CameraUtil.calBestPreviewSize(mCameraParam, 480, 640);
+                        mPreviewSize = CameraUtil.calBestPreviewSize(mCameraParam, 720, 960);
                         int width = mPreviewSize.width;
                         int height = mPreviewSize.height;
                         mCameraParam.setPreviewSize(width, height);

@@ -55,6 +55,7 @@ class MainActivity : AppCompatActivity(), RemoveFaceControllerCallbacks {
     private lateinit var animValueText: TextView
     private lateinit var securityValueText: TextView
     private lateinit var nightBrightValueText: TextView
+    private lateinit var capsuleSpeedValueText: TextView
 
     private var isDarkTheme = false
     private var appleBlue = 0
@@ -145,7 +146,7 @@ class MainActivity : AppCompatActivity(), RemoveFaceControllerCallbacks {
             setPadding(0, dp(12), 0, dp(4))
         })
         headerBox.addView(TextView(themedCtx).apply {
-            text = "فتح القفل السريع والحماية ثلاثية الأبعاد • 120fps"
+            text = "فتح القفل السريع والفيزياء السائلة • 480Hz Engine"
             textSize = 14f
             setTextColor(textSecondary)
             gravity = Gravity.CENTER
@@ -233,7 +234,7 @@ class MainActivity : AppCompatActivity(), RemoveFaceControllerCallbacks {
         faceActionsGroup.addView(createHairlineDivider())
 
         val previewRow = TextView(themedCtx).apply {
-            text = "معاينة كبسولة قطرة الماء (120fps)"
+            text = "معاينة كبسولة قطرة الماء الحية"
             textSize = 16f
             setTextColor(appleBlue)
             setPadding(dp(16), dp(14), dp(16), dp(14))
@@ -279,11 +280,27 @@ class MainActivity : AppCompatActivity(), RemoveFaceControllerCallbacks {
         smartGroup.addView(createHairlineDivider())
 
         smartGroup.addView(createSmartToggleRow(
-            title = "كبسولة قطرة الماء ثلاثية الأبعاد",
-            subtitle = "فيزياء سائلة 120fps من حافة الشاشة مع كرة 3D وقفل أبيض",
+            title = "الحماية في الجيب أو الغطاء المغلق",
+            subtitle = "منع تشغيل الكاميرا والإضاءة عند تغطية مستشعر القرب",
+            key = SmartFaceEngine.KEY_POCKET_PROTECTION,
+            defaultVal = true
+        ))
+        smartGroup.addView(createHairlineDivider())
+
+        smartGroup.addView(createSmartToggleRow(
+            title = "كبسولة قطرة الماء الحية",
+            subtitle = "خروج سائل ناعم من حافة الشاشة مع رمز Face ID الحي والقفل",
             key = SmartFaceEngine.KEY_CAPSULE_ANIM,
             defaultVal = true
         ))
+        smartGroup.addView(createHairlineDivider())
+
+        val speedRow = createPickerRow(
+            title = "إيقاع خروج قطرة الماء",
+            initialVal = getCapsuleSpeedLabel(smartPrefs.getInt(SmartFaceEngine.KEY_CAPSULE_SPEED, SmartFaceEngine.CAPSULE_SPEED_GRACEFUL)),
+            onClick = { showCapsuleSpeedPicker() }
+        ) { capsuleSpeedValueText = it }
+        smartGroup.addView(speedRow)
         smartGroup.addView(createHairlineDivider())
 
         smartGroup.addView(createSmartToggleRow(
@@ -295,8 +312,8 @@ class MainActivity : AppCompatActivity(), RemoveFaceControllerCallbacks {
         smartGroup.addView(createHairlineDivider())
 
         smartGroup.addView(createSmartToggleRow(
-            title = "لوحة الإضاءة البيضاء في الظلام",
-            subtitle = "تعمل بثبات في الظلام الدامس لإضاءة الوجه تلقائياً",
+            title = "لوحة الإضاءة البيضاء في الظلام الدامس",
+            subtitle = "تعمل فقط في الظلام التام بعد استقرار الكاميرا",
             key = SmartFaceEngine.KEY_NIGHT_LIGHT,
             defaultVal = true
         ))
@@ -402,13 +419,45 @@ class MainActivity : AppCompatActivity(), RemoveFaceControllerCallbacks {
         }
         val items = arrayOf("معاينة فتح القفل (قطرة الماء ← قفل مفتوح)", "معاينة الرفض (محاولة فتح ← ارتداد مغلق)")
         AlertDialog.Builder(themedCtx)
-            .setTitle("معاينة كبسولة قطرة الماء 120fps")
+            .setTitle("معاينة كبسولة قطرة الماء الحية")
             .setItems(items) { _, which ->
                 val mode = if (which == 0) "unlock" else "reject"
                 sendBroadcast(Intent(LockscreenFaceAuthService.ACTION_PREVIEW_CAPSULE).apply {
                     setPackage(packageName)
                     putExtra(LockscreenFaceAuthService.EXTRA_PREVIEW_MODE, mode)
                 })
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun getCapsuleSpeedLabel(mode: Int): String = when (mode) {
+        SmartFaceEngine.CAPSULE_SPEED_CINEMATIC -> "سينمائي ناعم جداً"
+        SmartFaceEngine.CAPSULE_SPEED_SNAPPY -> "سريع وخاطف"
+        else -> "ناعم ومريح"
+    }
+
+    private fun showCapsuleSpeedPicker() {
+        val labels = arrayOf(
+            "سينمائي ناعم جداً (خروج بطيء واضح ومهيب)",
+            "ناعم ومريح — موصى به (توازن مثالي وسلاسة حريرية)",
+            "سريع وخاطف (استجابة فورية)"
+        )
+        val values = intArrayOf(
+            SmartFaceEngine.CAPSULE_SPEED_CINEMATIC,
+            SmartFaceEngine.CAPSULE_SPEED_GRACEFUL,
+            SmartFaceEngine.CAPSULE_SPEED_SNAPPY
+        )
+        val current = smartPrefs.getInt(SmartFaceEngine.KEY_CAPSULE_SPEED, SmartFaceEngine.CAPSULE_SPEED_GRACEFUL)
+        val currentIdx = values.indexOf(current).coerceAtLeast(0)
+
+        AlertDialog.Builder(themedCtx)
+            .setTitle("إيقاع خروج قطرة الماء")
+            .setSingleChoiceItems(labels, currentIdx) { dialog, which ->
+                val chosen = values[which]
+                smartPrefs.edit().putInt(SmartFaceEngine.KEY_CAPSULE_SPEED, chosen).apply()
+                capsuleSpeedValueText.text = getCapsuleSpeedLabel(chosen)
+                dialog.dismiss()
             }
             .setNegativeButton("إلغاء", null)
             .show()
@@ -680,7 +729,12 @@ class MainActivity : AppCompatActivity(), RemoveFaceControllerCallbacks {
 
         if (isEnrolled) {
             statusTitle.text = "التعرّف على الوجه مُفعّل"
-            statusSubtitle.text = "البصمة رباعية الزوايا مشفّرة عتادياً بـ AES-256-GCM"
+            val speedSuffix = if (SmartFaceEngine.lastUnlockDurationMs > 0L) {
+                " • آخر فتح: ${SmartFaceEngine.lastUnlockDurationMs}ms"
+            } else {
+                ""
+            }
+            statusSubtitle.text = "مشفّر عتادياً AES-256-GCM$speedSuffix"
             enrollRowText.text = "إعادة إعداد مظهر الوجه"
 
             testRowText.alpha = 1.0f
