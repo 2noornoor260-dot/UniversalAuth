@@ -40,15 +40,15 @@ public class Module implements IXposedHookLoadPackage {
     private static final String KEYGUARD_UPDATE_MONITOR_LAST_MODE = "ax.nd.universalauth.last-mode";
 
     private static final int SHADE_LOCKED = 2;
-    private static final long INACTIVITY_PIN_TIMEOUT_MS = 45L * 60L * 1000L;
+    private static final long INACTIVITY_PIN_TIMEOUT_MS = 4L * 60L * 60L * 1000L; // 4 hours (aligned with FaceAuthService)
 
     private Method isUserInLockdownMethod;
     private Object cachedKum;
     private Object cachedStatusBar;
     private Class<?> cachedStatusBarClass;
 
-    private long lastSuccessfulUnlockElapsedMs = 0L;
-    private boolean pinRequiredByInactivity = false;
+    private volatile long lastSuccessfulUnlockElapsedMs = 0L;
+    private volatile boolean pinRequiredByInactivity = false;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
@@ -57,35 +57,59 @@ public class Module implements IXposedHookLoadPackage {
             isUserInLockdownMethod = getIsUserInLockdownMethod(kumClazz);
 
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    Class<?> statusBarClass = lpparam.classLoader.loadClass(CENTRAL_SURFACES_IMPL_CLASS);
-                    hookStatusBar(lpparam, statusBarClass);
-                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S_V2) {
-                    Class<?> statusBarClass = lpparam.classLoader.loadClass(CENTRAL_SURFACES_CLASS);
-                    hookStatusBar(lpparam, statusBarClass);
-                } else {
-                    Class<?> statusBarClass = lpparam.classLoader.loadClass(STATUS_BAR_CLASS);
-                    hookStatusBar(lpparam, statusBarClass);
-                }
+                Class<?> statusBarClass = resolveStatusBarClass(lpparam.classLoader);
+                hookStatusBar(lpparam, statusBarClass);
             } catch (Throwable th) {
-                XposedBridge.log("failed to load status bar class");
+                XposedBridge.log("UniversalAuth: failed to load status bar class");
                 XposedBridge.log(th);
             }
 
             try {
                 addHookEarlyUnlock(kumClazz, lpparam);
             } catch (Throwable th) {
-                XposedBridge.log("Failed to hook early unlock, early unlock hook will not work:");
+                XposedBridge.log("UniversalAuth: Failed to hook early unlock:");
                 XposedBridge.log(th);
             }
 
             try {
                 TrustHook.INSTANCE.hookKum(kumClazz);
             } catch (Throwable th) {
-                XposedBridge.log("Failed to hook trust hook, trust hook will not work:");
+                XposedBridge.log("UniversalAuth: Failed to hook trust hook:");
                 XposedBridge.log(th);
             }
         }
+    }
+
+    private Class<?> resolveStatusBarClass(ClassLoader classLoader) throws ClassNotFoundException {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            try {
+                return classLoader.loadClass(CENTRAL_SURFACES_IMPL_CLASS);
+            } catch (ClassNotFoundException ignored) {
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S_V2) {
+            try {
+                return classLoader.loadClass(CENTRAL_SURFACES_IMPL_CLASS);
+            } catch (ClassNotFoundException ignored) {
+                try {
+                    return classLoader.loadClass(CENTRAL_SURFACES_CLASS);
+                } catch (ClassNotFoundException ignored2) {
+                }
+            }
+        }
+        return classLoader.loadClass(STATUS_BAR_CLASS);
+    }
+
+    private Field findFieldInHierarchy(Class<?> clazz, String fieldName) throws NoSuchFieldException {
+        Class<?> current = clazz;
+        while (current != null) {
+            try {
+                return asAccessible(current.getDeclaredField(fieldName));
+            } catch (NoSuchFieldException ignored) {
+                current = current.getSuperclass();
+            }
+        }
+        throw new NoSuchFieldException("Field " + fieldName + " not found in " + clazz.getName());
     }
 
     private void hookStatusBar(XC_LoadPackage.LoadPackageParam lpparam, Class<?> statusBarClass) {
@@ -131,15 +155,10 @@ public class Module implements IXposedHookLoadPackage {
     private void setLockscreenUnlocked(boolean unlocked) {
         if (cachedKum == null) return;
         try {
-            int userId = 0;
-            try {
-                Method getCurrentUser = android.app.ActivityManager.class.getMethod("getCurrentUser");
-                userId = (int) getCurrentUser.invoke(null);
-            } catch (Throwable ignored) {
-            }
+            int userId = Util.INSTANCE.getCurrentUser();
 
             try {
-                Field trustField = asAccessible(cachedKum.getClass().getDeclaredField("mUserHasTrust"));
+                Field trustField = findFieldInHierarchy(cachedKum.getClass(), "mUserHasTrust");
                 android.util.SparseBooleanArray trustArray = (android.util.SparseBooleanArray) trustField.get(cachedKum);
                 if (trustArray != null) {
                     trustArray.put(userId, unlocked);
@@ -147,11 +166,24 @@ public class Module implements IXposedHookLoadPackage {
             } catch (Throwable ignored) {
             }
 
+            boolean notified = false;
             try {
                 Method onTrustChanged = asAccessible(cachedKum.getClass().getDeclaredMethod(
                         "onTrustChanged", boolean.class, boolean.class, int.class, int.class, java.util.List.class));
                 onTrustChanged.invoke(cachedKum, unlocked, unlocked, userId, 0, null);
-            } catch (Throwable t1) {
+                notified = true;
+            } catch (Throwable ignored) {
+            }
+            if (!notified) {
+                try {
+                    Method onTrustChangedLegacy = asAccessible(cachedKum.getClass().getDeclaredMethod(
+                            "onTrustChanged", boolean.class, int.class, int.class, java.util.List.class));
+                    onTrustChangedLegacy.invoke(cachedKum, unlocked, userId, 0, null);
+                    notified = true;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!notified) {
                 try {
                     Method sendUpdates = asAccessible(cachedKum.getClass().getDeclaredMethod("sendUpdates", int.class));
                     sendUpdates.invoke(cachedKum, userId);
@@ -161,7 +193,7 @@ public class Module implements IXposedHookLoadPackage {
 
             if (cachedStatusBar != null && cachedStatusBarClass != null) {
                 try {
-                    Field kscField = asAccessible(cachedStatusBarClass.getDeclaredField("mKeyguardStateController"));
+                    Field kscField = findFieldInHierarchy(cachedStatusBarClass, "mKeyguardStateController");
                     Object ksc = kscField.get(cachedStatusBar);
                     if (ksc != null) {
                         try {
@@ -182,21 +214,21 @@ public class Module implements IXposedHookLoadPackage {
     }
 
     private void addHookEarlyUnlock(Class<?> kumClazz, XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
-        Field mStatusBarStateControllerField = asAccessible(kumClazz.getDeclaredField("mStatusBarStateController"));
+        Field mStatusBarStateControllerField = findFieldInHierarchy(kumClazz, "mStatusBarStateController");
         Field mKeyguardIsVisibleField;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            mKeyguardIsVisibleField = asAccessible(kumClazz.getDeclaredField("mKeyguardShowing"));
-        } else {
-            mKeyguardIsVisibleField = asAccessible(kumClazz.getDeclaredField("mKeyguardIsVisible"));
+        try {
+            mKeyguardIsVisibleField = findFieldInHierarchy(kumClazz, "mKeyguardShowing");
+        } catch (NoSuchFieldException ignored) {
+            mKeyguardIsVisibleField = findFieldInHierarchy(kumClazz, "mKeyguardIsVisible");
         }
-        Field mDeviceInteractiveField = asAccessible(kumClazz.getDeclaredField("mDeviceInteractive"));
-        Field mGoingToSleepField = asAccessible(kumClazz.getDeclaredField("mGoingToSleep"));
-        Field mContextField = asAccessible(kumClazz.getDeclaredField("mContext"));
+        Field mDeviceInteractiveField = findFieldInHierarchy(kumClazz, "mDeviceInteractive");
+        Field mGoingToSleepField = findFieldInHierarchy(kumClazz, "mGoingToSleep");
+        Field mContextField = findFieldInHierarchy(kumClazz, "mContext");
 
         Class<?> sbscClazz;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        try {
             sbscClazz = lpparam.classLoader.loadClass(STATUS_BAR_STATE_CONTROLLER_IMPL_CLASS);
-        } else {
+        } catch (ClassNotFoundException ignored) {
             sbscClazz = lpparam.classLoader.loadClass(STATUS_BAR_STATE_CONTROLLER_CLASS);
         }
         Method getStateMethod = asAccessible(sbscClazz.getDeclaredMethod("getState"));
@@ -211,6 +243,7 @@ public class Module implements IXposedHookLoadPackage {
                 }
 
                 Object sbsc = mStatusBarStateControllerField.get(kum);
+                if (sbsc == null) return;
                 boolean mKeyguardIsVisible = mKeyguardIsVisibleField.getBoolean(kum);
                 boolean mDeviceInteractive = mDeviceInteractiveField.getBoolean(kum);
                 boolean mGoingToSleep = mGoingToSleepField.getBoolean(kum);
@@ -270,23 +303,8 @@ public class Module implements IXposedHookLoadPackage {
             lastSuccessfulUnlockElapsedMs = SystemClock.elapsedRealtime();
         }
 
-        Class<?> systemUiClass;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            systemUiClass = classLoader.loadClass(CENTRAL_SURFACES_IMPL_CLASS);
-        } else if (Build.VERSION.SDK_INT > Build.VERSION_CODES.S_V2) {
-            systemUiClass = classLoader.loadClass(CORE_STARTABLE_CLASS);
-        } else if (Build.VERSION.SDK_INT == Build.VERSION_CODES.S_V2) {
-            try {
-                systemUiClass = classLoader.loadClass(SYSTEM_UI_CLASS);
-            } catch (ClassNotFoundException ex) {
-                systemUiClass = classLoader.loadClass(CORE_STARTABLE_CLASS);
-            }
-        } else {
-            systemUiClass = classLoader.loadClass(SYSTEM_UI_CLASS);
-        }
-
-        Context context = (Context) asAccessible(systemUiClass.getDeclaredField("mContext")).get(statusBar);
-        Object kum = asAccessible(statusBarClass.getDeclaredField("mKeyguardUpdateMonitor")).get(statusBar);
+        Context context = (Context) findFieldInHierarchy(statusBarClass, "mContext").get(statusBar);
+        Object kum = findFieldInHierarchy(statusBarClass, "mKeyguardUpdateMonitor").get(statusBar);
         cachedKum = kum;
 
         UnlockMethod method = hookStatusBarBiometricUnlock(classLoader, statusBar, statusBarClass);
@@ -294,7 +312,7 @@ public class Module implements IXposedHookLoadPackage {
         BroadcastReceiver userPresentReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context ctx, Intent intent) {
-                if (Intent.ACTION_USER_PRESENT.equals(intent.getAction())) {
+                if (intent != null && Intent.ACTION_USER_PRESENT.equals(intent.getAction())) {
                     recordSuccessfulUnlock();
                 }
             }
@@ -327,21 +345,39 @@ public class Module implements IXposedHookLoadPackage {
     }
 
     private Object getBiometricUnlockControllerFromStatusBar(Object statusBar, Class<?> statusBarClass) throws NoSuchFieldException, IllegalAccessException {
-        return asAccessible(statusBarClass.getDeclaredField("mBiometricUnlockController")).get(statusBar);
+        return findFieldInHierarchy(statusBarClass, "mBiometricUnlockController").get(statusBar);
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private Object resolveFaceUnlockSource(Class<?> biometricUnlockSourceClass) {
+        try {
+            if (biometricUnlockSourceClass.isEnum()) {
+                return Enum.valueOf((Class<Enum>) biometricUnlockSourceClass, "FACE_SENSOR");
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private UnlockMethod hookStatusBarBiometricUnlock(ClassLoader classLoader, Object statusBar, Class<?> statusBarClass) throws Throwable {
         Object biometricUnlockController = getBiometricUnlockControllerFromStatusBar(statusBar, statusBarClass);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            Class<?> biometricUnlockScoreClass = classLoader.loadClass(BIOMETRIC_UNLOCK_SOURCE_CLASS);
-            Method startWakeAndUnlock = asAccessible(biometricUnlockController.getClass().getDeclaredMethod("startWakeAndUnlock", int.class, biometricUnlockScoreClass));
+            try {
+                Class<?> biometricUnlockSourceClass = classLoader.loadClass(BIOMETRIC_UNLOCK_SOURCE_CLASS);
+                Method startWakeAndUnlock = asAccessible(
+                        biometricUnlockController.getClass().getDeclaredMethod("startWakeAndUnlock", int.class, biometricUnlockSourceClass)
+                );
+                Object faceSource = resolveFaceUnlockSource(biometricUnlockSourceClass);
 
-            return intent -> {
-                if (intent.getBooleanExtra(EXTRA_BYPASS_KEYGUARD, true)) {
-                    int unlockMode = intent.getIntExtra(EXTRA_UNLOCK_MODE, MODE_UNLOCK_FADING);
-                    startWakeAndUnlock.invoke(biometricUnlockController, unlockMode, null);
-                }
-            };
+                return intent -> {
+                    if (intent.getBooleanExtra(EXTRA_BYPASS_KEYGUARD, true)) {
+                        int unlockMode = intent.getIntExtra(EXTRA_UNLOCK_MODE, MODE_UNLOCK_FADING);
+                        startWakeAndUnlock.invoke(biometricUnlockController, unlockMode, faceSource);
+                    }
+                };
+            } catch (Throwable ignored) {
+                // Fall through to legacy 1-arg startWakeAndUnlock(int) if ROM differs
+            }
         }
         Method startWakeAndUnlock = asAccessible(biometricUnlockController.getClass().getDeclaredMethod("startWakeAndUnlock", int.class));
 

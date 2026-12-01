@@ -11,11 +11,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.hardware.Camera;
+import android.os.Build;
 import android.os.Handler;
-import android.os.HandlerThread;
 import android.os.IBinder;
-import android.os.Looper;
-import android.os.Message;
 import android.os.RemoteException;
 import android.os.SystemClock;
 import android.util.Log;
@@ -27,6 +25,7 @@ import com.android.internal.util.custom.faceunlock.IFaceServiceReceiver;
 
 import ax.nd.faceunlock.AppConstants;
 import ax.nd.faceunlock.FaceApplication;
+import ax.nd.faceunlock.backend.FaceUnlockVendorImpl;
 import ax.nd.faceunlock.camera.CameraFaceAuthController;
 import ax.nd.faceunlock.camera.CameraFaceEnrollController;
 import ax.nd.faceunlock.util.NotificationUtils;
@@ -41,8 +40,8 @@ import java.util.Random;
 public class FaceAuthService extends Service {
     private static final String ALARM_FAIL_TIMEOUT_LOCKOUT = "ax.nd.faceunlock.ACTION_LOCKOUT_RESET";
     private static final String ALARM_TIMEOUT_FREEZED = "ax.nd.faceunlock.freezedtimeout";
-    private static final long DEFAULT_IDLE_TIMEOUT_MS = 3600000 * 4; // 4 hours
-    private static final long FAIL_LOCKOUT_TIMEOUT_MS = 30000; // 30 seconds
+    private static final long DEFAULT_IDLE_TIMEOUT_MS = 3600000L * 4L; // 4 hours
+    private static final long FAIL_LOCKOUT_TIMEOUT_MS = 30000L; // 30 seconds
     private static final int MAX_FAILED_ATTEMPTS_LOCKOUT_PERMANENT = 10;
     private static final int MAX_FAILED_ATTEMPTS_LOCKOUT_TIMED = 5;
     private static final String TAG = FaceAuthService.class.getName();
@@ -68,9 +67,11 @@ public class FaceAuthService extends Service {
     private boolean mUserUnlocked = false;
     private FacePPPreloader preloader;
     private PreloadedInstance preloadedInstance;
+
     private final BroadcastReceiver mReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
+            if (intent == null || intent.getAction() == null) return;
             String action = intent.getAction();
             if (Util.DEBUG) {
                 Log.d(FaceAuthService.TAG, "OnReceive intent = " + intent);
@@ -96,17 +97,18 @@ public class FaceAuthService extends Service {
         }
     };
     private int mUserId;
+
     private final CameraFaceAuthController.ServiceCallback mCameraAuthControllerCallback = new CameraFaceAuthController.ServiceCallback() {
 
         @Override
-        public int handlePreviewData(byte[] bArr, int i, int i2) {
+        public int handlePreviewData(byte[] bArr, int i, int i2, int rotation) {
             int[] iArr = new int[20];
             if (Util.DEBUG) {
-                Log.d(FaceAuthService.TAG, "handleData start");
+                Log.d(FaceAuthService.TAG, "handleData start rot=" + rotation);
             }
-            int compare = mFaceAuth.compare(bArr, i, i2, 0, true, true, iArr);
+            int compare = mFaceAuth.compare(bArr, i, i2, rotation, true, true, iArr);
             if (Util.DEBUG) {
-                Log.d(TAG, "handleData result = " + compare + " run: fake = " + iArr[0] + ", low = " + iArr[1] + ", compare score:" + iArr[2] + " live score:" + (((double) iArr[3]) / 100.0d));
+                Log.d(TAG, "handleData result = " + compare);
             }
             try {
                 synchronized (this) {
@@ -114,7 +116,13 @@ public class FaceAuthService extends Service {
                         return -1;
                     }
                     if (compare == 0) {
-                        mFaceReceiver.onAuthenticated(mShareUtil.getIntValueByKey(AppConstants.SHARED_KEY_FACE_ID), mUserId, mShareUtil.getByteArrayValueByKey(AppConstants.SHARED_KEY_ENROLL_TOKEN));
+                        if (mFaceReceiver != null) {
+                            mFaceReceiver.onAuthenticated(
+                                    mShareUtil.getIntValueByKey(AppConstants.SHARED_KEY_FACE_ID),
+                                    mUserId,
+                                    mShareUtil.getByteArrayValueByKey(AppConstants.SHARED_KEY_ENROLL_TOKEN)
+                            );
+                        }
                         resetLockoutCount();
                         stopAuthrate();
                     }
@@ -133,7 +141,7 @@ public class FaceAuthService extends Service {
 
         @Override
         public void onTimeout(boolean withFace) {
-            if (Util.DEBUG){
+            if (Util.DEBUG) {
                 Log.d(TAG, "onTimeout, withFace=" + withFace);
             }
             try {
@@ -142,10 +150,9 @@ public class FaceAuthService extends Service {
                 }
                 if (mLockoutType != LOCKOUT_TYPE_DISABLED) {
                     sendLockoutError();
-                }else{
+                } else if (mFaceReceiver != null) {
                     mFaceReceiver.onAuthenticated(0, -1, mShareUtil.getByteArrayValueByKey(AppConstants.SHARED_KEY_ENROLL_TOKEN));
                 }
-                stopAuthrate();
             } catch (RemoteException e) {
                 e.printStackTrace();
             }
@@ -155,13 +162,16 @@ public class FaceAuthService extends Service {
         @Override
         public void onCameraError() {
             try {
-                mFaceReceiver.onError(5, 0);
+                if (mFaceReceiver != null) {
+                    mFaceReceiver.onError(5, 0);
+                }
             } catch (RemoteException e) {
                 e.printStackTrace();
             }
             stopAuthrate();
         }
     };
+
     private final CameraFaceEnrollController.CameraCallback mCameraEnrollServiceCallback = new CameraFaceEnrollController.CameraCallback() {
         static final int FEATURE_SIZE = 10000;
         final byte[] mImage = new byte[40000];
@@ -184,22 +194,25 @@ public class FaceAuthService extends Service {
                     return -1;
                 }
                 try {
-                    int i4 = iArr[0] + 1;
+                    int newFaceId = iArr[0] + 1;
                     if (saveFeature == 0) {
-                        int intValue = mShareUtil.getIntValueByKey(AppConstants.SHARED_KEY_FACE_ID);
-                        if (intValue > 0) {
-                            mFaceAuth.deleteFeature(intValue);
-                        }
-                        if (i4 > 0) {
-                            mShareUtil.saveIntValue(AppConstants.SHARED_KEY_FACE_ID, i4);
+                        // CRITICAL FIX: Do NOT call deleteFeature() after saveFeature == 0!
+                        // Old templates were already removed before enrollment started; calling deleteFeature here
+                        // would immediately erase the newly saved SmartFaceEngine templates!
+                        if (newFaceId > 0) {
+                            mShareUtil.saveIntValue(AppConstants.SHARED_KEY_FACE_ID, newFaceId);
                             mShareUtil.saveByteArrayValue(AppConstants.SHARED_KEY_ENROLL_TOKEN, mEnrollToken);
                             Util.setFaceUnlockAvailable(getApplicationContext());
                             NotificationUtils.checkAndShowNotification(getApplicationContext());
                         }
                         stopEnroll();
-                        mFaceReceiver.onEnrollResult(i4, mUserId, 0);
+                        if (mFaceReceiver != null) {
+                            mFaceReceiver.onEnrollResult(newFaceId, mUserId, 0);
+                        }
                     } else if (saveFeature == 19) {
-                        mFaceReceiver.onEnrollResult(i4, mUserId, 1);
+                        if (mFaceReceiver != null) {
+                            mFaceReceiver.onEnrollResult(newFaceId, mUserId, 1);
+                        }
                     }
                 } catch (RemoteException e) {
                     e.printStackTrace();
@@ -218,7 +231,9 @@ public class FaceAuthService extends Service {
         public void onTimeout() {
             try {
                 stopEnroll();
-                mFaceReceiver.onError(3, 0);
+                if (mFaceReceiver != null) {
+                    mFaceReceiver.onError(3, 0);
+                }
             } catch (RemoteException e) {
                 e.printStackTrace();
             }
@@ -228,7 +243,9 @@ public class FaceAuthService extends Service {
         public void onCameraError() {
             try {
                 stopEnroll();
-                mFaceReceiver.onError(5, 0);
+                if (mFaceReceiver != null) {
+                    mFaceReceiver.onError(5, 0);
+                }
             } catch (RemoteException e) {
                 e.printStackTrace();
             }
@@ -276,7 +293,11 @@ public class FaceAuthService extends Service {
         intentFilter.addAction(Intent.ACTION_SCREEN_OFF);
         intentFilter.addAction(Intent.ACTION_USER_PRESENT);
         intentFilter.setPriority(IntentFilter.SYSTEM_HIGH_PRIORITY);
-        registerReceiver(mReceiver, intentFilter, RECEIVER_EXPORTED);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(mReceiver, intentFilter, RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(mReceiver, intentFilter);
+        }
         if (Util.DEBUG) {
             Log.d(TAG, "OnCreate end");
         }
@@ -289,7 +310,10 @@ public class FaceAuthService extends Service {
             Log.d(TAG, "onDestroy");
         }
         mFaceAuth.release();
-        unregisterReceiver(mReceiver);
+        try {
+            unregisterReceiver(mReceiver);
+        } catch (IllegalArgumentException ignored) {
+        }
         preloader.release(preloadedInstance);
     }
 
@@ -315,7 +339,9 @@ public class FaceAuthService extends Service {
     private void stopCurrentWork() {
         if (mCameraAuthController != null) {
             try {
-                mFaceReceiver.onError(10, 0);
+                if (mFaceReceiver != null) {
+                    mFaceReceiver.onError(10, 0);
+                }
             } catch (RemoteException e) {
                 e.printStackTrace();
             }
@@ -323,7 +349,9 @@ public class FaceAuthService extends Service {
         }
         if (mCameraEnrollController != null) {
             try {
-                mFaceReceiver.onError(10, 0);
+                if (mFaceReceiver != null) {
+                    mFaceReceiver.onError(10, 0);
+                }
             } catch (RemoteException e2) {
                 e2.printStackTrace();
             }
@@ -355,16 +383,15 @@ public class FaceAuthService extends Service {
     }
 
     private void increaseAndCheckLockout() {
-        if (mOnLockoutTimer || mLockoutType != LOCKOUT_TYPE_DISABLED){
+        if (mOnLockoutTimer || mLockoutType != LOCKOUT_TYPE_DISABLED) {
             return;
         }
         synchronized (mAuthErrorCount) {
             mAuthErrorCount += 1;
             mAuthErrorThrottleCount += 1;
             Log.d(TAG, "increaseAndCheckLockout, mAuthErrorCount=" + mAuthErrorCount + ", mAuthErrorThrottleCount=" + mAuthErrorThrottleCount);
-            Log.d(TAG, "mUserUnlocked=" + mUserUnlocked);
 
-            if (mUserUnlocked && mAuthErrorCount == MAX_FAILED_ATTEMPTS_LOCKOUT_TIMED){
+            if (mUserUnlocked && mAuthErrorCount == MAX_FAILED_ATTEMPTS_LOCKOUT_TIMED) {
                 Log.d(TAG, "Too many attempts, lockout permanent because device is unlocked");
                 mLockoutType = LOCKOUT_TYPE_PERMANENT;
                 cancelLockoutTimer();
@@ -385,13 +412,13 @@ public class FaceAuthService extends Service {
         }
     }
 
-    private void updateTimersAndLockout(){
+    private void updateTimersAndLockout() {
         if (mShareUtil.getIntValueByKey(AppConstants.SHARED_KEY_FACE_ID) > -1 && !mUserUnlocked) {
-            if (!mOnIdleTimer){
+            if (!mOnIdleTimer) {
                 cancelIdleTimer();
                 startIdleTimer();
             }
-        }else{
+        } else {
             cancelIdleTimer();
             resetLockoutCount();
         }
@@ -429,20 +456,12 @@ public class FaceAuthService extends Service {
             if (Util.DEBUG) {
                 Log.d(FaceAuthService.TAG, "enroll");
             }
-            boolean z = true;
-            // TODO Disabled challenge? Is this safe?
-            if (Util.isFaceUnlockDisabledByDPM(FaceAuthService.this) /*|| mChallenge == 0*/ || bArr == null) {
-                StringBuilder sb = new StringBuilder();
-                sb.append("enroll error ! hasChallenge = ");
-                sb.append(preloadedInstance.mChallenge != 0);
-                sb.append(" hasCryptoToken = ");
-                if (bArr == null) {
-                    z = false;
-                }
-                sb.append(z);
-                Log.e(TAG, sb.toString());
+            if (Util.isFaceUnlockDisabledByDPM(FaceAuthService.this) || bArr == null) {
+                Log.e(TAG, "enroll error: disabled by DPM or missing token");
                 try {
-                    mFaceReceiver.onError(3, 0);
+                    if (mFaceReceiver != null) {
+                        mFaceReceiver.onError(3, 0);
+                    }
                 } catch (RemoteException e) {
                     e.printStackTrace();
                 }
@@ -454,6 +473,7 @@ public class FaceAuthService extends Service {
                     mShareUtil.removeSharePreferences(AppConstants.SHARED_KEY_FACE_ID);
                     mShareUtil.removeSharePreferences(AppConstants.SHARED_KEY_ENROLL_TOKEN);
                 }
+                FaceUnlockVendorImpl.getInstance().resetEnrollProgress();
                 resetLockoutCount();
                 mWorkHandler.post(() -> {
                     mFaceAuth.saveFeatureStart();
@@ -480,7 +500,9 @@ public class FaceAuthService extends Service {
                     stopEnroll();
                 }
                 try {
-                    mFaceReceiver.onError(5, 0);
+                    if (mFaceReceiver != null) {
+                        mFaceReceiver.onError(5, 0);
+                    }
                 } catch (RemoteException e) {
                     e.printStackTrace();
                 }
@@ -494,7 +516,9 @@ public class FaceAuthService extends Service {
             }
             if (Util.isFaceUnlockDisabledByDPM(FaceAuthService.this)) {
                 try {
-                    mFaceReceiver.onError(5, 0);
+                    if (mFaceReceiver != null) {
+                        mFaceReceiver.onError(5, 0);
+                    }
                 } catch (RemoteException e) {
                     e.printStackTrace();
                 }
@@ -504,11 +528,10 @@ public class FaceAuthService extends Service {
                 mWorkHandler.post(() -> {
                     mFaceAuth.compareStart();
                     synchronized (this) {
-                        if (mCameraAuthController == null) {
-                            mCameraAuthController = new CameraFaceAuthController(FaceAuthService.this, mCameraAuthControllerCallback);
-                        } else {
+                        if (mCameraAuthController != null) {
                             mCameraAuthController.stop();
                         }
+                        mCameraAuthController = new CameraFaceAuthController(FaceAuthService.this, mCameraAuthControllerCallback);
                         mCameraAuthController.start();
                     }
                 });
@@ -530,7 +553,9 @@ public class FaceAuthService extends Service {
                 mShareUtil.removeSharePreferences(AppConstants.SHARED_KEY_ENROLL_TOKEN);
                 Util.setFaceUnlockAvailable(getApplicationContext());
                 try {
-                    mFaceReceiver.onRemoved(new int[]{i}, mUserId);
+                    if (mFaceReceiver != null) {
+                        mFaceReceiver.onRemoved(new int[]{i}, mUserId);
+                    }
                 } catch (RemoteException e) {
                     e.printStackTrace();
                 }
@@ -571,7 +596,7 @@ public class FaceAuthService extends Service {
             }
             preloadedInstance.mChallengeCount += 1;
             mWorkHandler.removeMessages(MSG_CHALLENGE_TIMEOUT);
-            mWorkHandler.sendEmptyMessageDelayed(MSG_CHALLENGE_TIMEOUT, i * 1000);
+            mWorkHandler.sendEmptyMessageDelayed(MSG_CHALLENGE_TIMEOUT, i * 1000L);
             return preloadedInstance.mChallenge;
         }
 
@@ -601,9 +626,9 @@ public class FaceAuthService extends Service {
         }
     }
 
-    private void sendLockoutError(){
+    private void sendLockoutError() {
         int errorCode = 0;
-        switch (mLockoutType){
+        switch (mLockoutType) {
             case LOCKOUT_TYPE_PERMANENT:
                 errorCode = BIOMETRIC_ERROR_LOCKOUT_PERMANENT;
                 break;
@@ -615,7 +640,9 @@ public class FaceAuthService extends Service {
                 break;
         }
         try {
-            mFaceReceiver.onError(errorCode, 0);
+            if (mFaceReceiver != null) {
+                mFaceReceiver.onError(errorCode, 0);
+            }
         } catch (RemoteException e2) {
             e2.printStackTrace();
         }

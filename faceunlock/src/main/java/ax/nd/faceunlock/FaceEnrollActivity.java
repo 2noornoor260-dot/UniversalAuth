@@ -38,6 +38,7 @@ import android.widget.TextView;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 
+import ax.nd.faceunlock.backend.FaceUnlockVendorImpl;
 import ax.nd.faceunlock.backend.SmartFaceEngine;
 import ax.nd.faceunlock.camera.CameraFaceEnrollController;
 import ax.nd.faceunlock.service.FaceAuthService;
@@ -60,6 +61,7 @@ public class FaceEnrollActivity extends FaceBaseActivity {
     protected HandlerThread mHandlerThread;
     protected CancellationSignal mEnrollmentCancel = new CancellationSignal();
     protected SharedUtil mSharedUtil;
+    private final Handler mUiHandler = new Handler(Looper.getMainLooper());
     private TextView mFaceEnrollMsg;
     private TextView mStepBadgeText;
     private FourSegmentAppleArcView mFourArcsView;
@@ -71,6 +73,16 @@ public class FaceEnrollActivity extends FaceBaseActivity {
     private boolean mIsActivityPaused = false;
     private CircleSurfaceView mSurface;
     private boolean mIsDarkTheme = false;
+
+    private final Runnable mProgressPoller = new Runnable() {
+        @Override
+        public void run() {
+            if (!mIsActivityPaused && !isFinishing() && !isDestroyed()) {
+                syncProgressUi();
+                mUiHandler.postDelayed(this, 80L);
+            }
+        }
+    };
 
     private final CameraFaceEnrollController.CameraCallback mCameraCallback = new CameraFaceEnrollController.CameraCallback() {
         @Override
@@ -134,11 +146,11 @@ public class FaceEnrollActivity extends FaceBaseActivity {
                 }
                 syncProgressUi();
                 if (i == 0) {
-                    new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                    mUiHandler.postDelayed(() -> {
                         if (!isDestroyed() && !isFinishing()) {
                             startFinishActivity();
                         }
-                    }, 650);
+                    }, 620L);
                 }
             });
         }
@@ -169,9 +181,7 @@ public class FaceEnrollActivity extends FaceBaseActivity {
         super.onCreate(bundle);
         mIsDarkTheme = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
         mSharedUtil = new SharedUtil(this);
-        SmartFaceEngine.currentEnrollPercent = 0f;
-        SmartFaceEngine.currentEnrollStage = 0;
-        SmartFaceEngine.currentEnrollHint = "حرّك رأسك ببطء نحو اليمين";
+        FaceUnlockVendorImpl.getInstance().resetEnrollProgress();
 
         int bg = mIsDarkTheme ? Color.parseColor("#000000") : Color.parseColor("#F5F5F7");
         getWindow().setStatusBarColor(bg);
@@ -230,7 +240,7 @@ public class FaceEnrollActivity extends FaceBaseActivity {
             if (!enrollCalled) {
                 enrollCalled = true;
                 try {
-                    authBinder.enroll(new byte[]{0}, 90, new int[]{1});
+                    authBinder.enroll(new byte[]{1}, 90, new int[]{1});
                 } catch (RemoteException e) {
                     try {
                         authCallback.onError(BiometricFaceConstants.FACE_ERROR_UNKNOWN, 0);
@@ -291,9 +301,6 @@ public class FaceEnrollActivity extends FaceBaseActivity {
         positionCameraArrowGuide();
     }
 
-    /**
-     * معاينة كاميرا دائرية كبيرة وواضحة بحجم كامل محاطة بـ 4 أقواس سميكة فقط (يمين، يسار، فوق، تحت)
-     */
     private void init() {
         int pageBg = mIsDarkTheme ? Color.parseColor("#000000") : Color.parseColor("#F5F5F7");
         int primaryText = mIsDarkTheme ? Color.parseColor("#FFFFFF") : Color.parseColor("#1D1D1F");
@@ -313,7 +320,6 @@ public class FaceEnrollActivity extends FaceBaseActivity {
         topSpacer.setLayoutParams(new LinearLayout.LayoutParams(1, 0, 0.75f));
         root.addView(topSpacer);
 
-        // حاوية الكاميرا الدائرية الكبيرة (276dp) + الأقواس الأربعة السميكة (306dp)
         int outerRingSize = dp(306);
         int camCircleSize = dp(274);
 
@@ -331,11 +337,9 @@ public class FaceEnrollActivity extends FaceBaseActivity {
         });
         cameraRingContainer.addView(mSurface, new FrameLayout.LayoutParams(camCircleSize, camCircleSize, Gravity.CENTER));
 
-        // قناع خارجي بلون الخلفية لضمان حواف دائرية مثالية دون تصغير الكاميرا
         CircularOuterMaskView maskView = new CircularOuterMaskView(this, pageBg, camCircleSize);
         cameraRingContainer.addView(maskView, new FrameLayout.LayoutParams(outerRingSize, outerRingSize, Gravity.CENTER));
 
-        // الأقواس الأربعة السميكة (يمين، يسار، فوق، تحت)
         mFourArcsView = new FourSegmentAppleArcView(this, mIsDarkTheme);
         cameraRingContainer.addView(mFourArcsView, new FrameLayout.LayoutParams(outerRingSize, outerRingSize, Gravity.CENTER));
 
@@ -387,15 +391,8 @@ public class FaceEnrollActivity extends FaceBaseActivity {
         setContentView(mRootFrame);
         syncProgressUi();
 
-        mSurface.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                if (!isFinishing() && !isDestroyed()) {
-                    syncProgressUi();
-                    mSurface.postDelayed(this, 100);
-                }
-            }
-        }, 100);
+        mUiHandler.removeCallbacks(mProgressPoller);
+        mUiHandler.postDelayed(mProgressPoller, 80L);
 
         if (mCameraEnrollService == null) {
             mCameraEnrollService = CameraFaceEnrollController.getInstance();
@@ -462,6 +459,7 @@ public class FaceEnrollActivity extends FaceBaseActivity {
         private final Paint inactiveArcPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint activeArcPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint doneArcPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF oval = new RectF();
         private int currentStage = 0;
         private float pulse = 0f;
         private ValueAnimator pulseAnim;
@@ -479,7 +477,7 @@ public class FaceEnrollActivity extends FaceBaseActivity {
             activeArcPaint.setColor(dark ? Color.parseColor("#0A84FF") : Color.parseColor("#007AFF"));
             activeArcPaint.setStyle(Paint.Style.STROKE);
             activeArcPaint.setStrokeCap(Paint.Cap.ROUND);
-            activeArcPaint.setStrokeWidth(strokeW + 1.0f * d);
+            activeArcPaint.setStrokeWidth(strokeW + 1.2f * d);
 
             doneArcPaint.setColor(dark ? Color.parseColor("#30D158") : Color.parseColor("#34C759"));
             doneArcPaint.setStyle(Paint.Style.STROKE);
@@ -487,7 +485,7 @@ public class FaceEnrollActivity extends FaceBaseActivity {
             doneArcPaint.setStrokeWidth(strokeW);
 
             pulseAnim = ValueAnimator.ofFloat(0f, 1f);
-            pulseAnim.setDuration(900L);
+            pulseAnim.setDuration(850L);
             pulseAnim.setRepeatCount(ValueAnimator.INFINITE);
             pulseAnim.setRepeatMode(ValueAnimator.REVERSE);
             pulseAnim.setInterpolator(new LinearInterpolator());
@@ -510,7 +508,7 @@ public class FaceEnrollActivity extends FaceBaseActivity {
             super.onDraw(canvas);
             float d = getResources().getDisplayMetrics().density;
             float pad = 6f * d;
-            RectF oval = new RectF(pad, pad, getWidth() - pad, getHeight() - pad);
+            oval.set(pad, pad, getWidth() - pad, getHeight() - pad);
 
             float[] startAngles = new float[]{-36f, 144f, 234f, 54f};
             float sweep = 72f;
@@ -542,6 +540,8 @@ public class FaceEnrollActivity extends FaceBaseActivity {
         private final Paint pillBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint pillStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint arrowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF boxRect = new RectF();
+        private final Path arrowPath = new Path();
         private final int blueColor;
         private final int greenColor;
         private int stage = 0;
@@ -569,7 +569,7 @@ public class FaceEnrollActivity extends FaceBaseActivity {
             arrowPaint.setStrokeWidth(2.4f * d);
 
             pulseAnim = ValueAnimator.ofFloat(0f, 1f);
-            pulseAnim.setDuration(900L);
+            pulseAnim.setDuration(880L);
             pulseAnim.setRepeatCount(ValueAnimator.INFINITE);
             pulseAnim.setRepeatMode(ValueAnimator.REVERSE);
             pulseAnim.setInterpolator(new LinearInterpolator());
@@ -612,9 +612,9 @@ public class FaceEnrollActivity extends FaceBaseActivity {
             float h = getHeight();
             float r = Math.min(w, h) * 0.5f;
 
-            RectF box = new RectF(1f * d, 1f * d, w - 1f * d, h - 1f * d);
-            canvas.drawRoundRect(box, r, r, pillBgPaint);
-            canvas.drawRoundRect(box, r, r, pillStrokePaint);
+            boxRect.set(1f * d, 1f * d, w - 1f * d, h - 1f * d);
+            canvas.drawRoundRect(boxRect, r, r, pillBgPaint);
+            canvas.drawRoundRect(boxRect, r, r, pillStrokePaint);
 
             float cx = w * 0.5f;
             float cy = h * 0.5f;
@@ -622,11 +622,11 @@ public class FaceEnrollActivity extends FaceBaseActivity {
 
             if (stage >= 4) {
                 arrowPaint.setColor(greenColor);
-                Path check = new Path();
-                check.moveTo(cx - 7f * d, cy);
-                check.lineTo(cx - 2f * d, cy + 5f * d);
-                check.lineTo(cx + 8f * d, cy - 6f * d);
-                canvas.drawPath(check, arrowPaint);
+                arrowPath.reset();
+                arrowPath.moveTo(cx - 7f * d, cy);
+                arrowPath.lineTo(cx - 2f * d, cy + 5f * d);
+                arrowPath.lineTo(cx + 8f * d, cy - 6f * d);
+                canvas.drawPath(arrowPath, arrowPaint);
                 return;
             }
 
@@ -654,11 +654,11 @@ public class FaceEnrollActivity extends FaceBaseActivity {
         private void drawChevron(Canvas canvas, float cx, float cy, float size, float angleDeg) {
             canvas.save();
             canvas.rotate(angleDeg, cx, cy);
-            Path p = new Path();
-            p.moveTo(cx - size * 0.45f, cy - size * 0.75f);
-            p.lineTo(cx + size * 0.45f, cy);
-            p.lineTo(cx - size * 0.45f, cy + size * 0.75f);
-            canvas.drawPath(p, arrowPaint);
+            arrowPath.reset();
+            arrowPath.moveTo(cx - size * 0.45f, cy - size * 0.75f);
+            arrowPath.lineTo(cx + size * 0.45f, cy);
+            arrowPath.lineTo(cx - size * 0.45f, cy + size * 0.75f);
+            canvas.drawPath(arrowPath, arrowPaint);
             canvas.restore();
         }
 
@@ -674,6 +674,7 @@ public class FaceEnrollActivity extends FaceBaseActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        mUiHandler.removeCallbacksAndMessages(null);
         if (mHandler != null && mHandlerThread != null) {
             mHandler.post(() -> mHandlerThread.quit());
         }
@@ -683,6 +684,7 @@ public class FaceEnrollActivity extends FaceBaseActivity {
     protected void onPause() {
         super.onPause();
         mIsActivityPaused = true;
+        mUiHandler.removeCallbacks(mProgressPoller);
         if (mCameraEnrollService != null) {
             mCameraEnrollService.setSurfaceHolder(null);
             mCameraEnrollService.stop(mCameraCallback);

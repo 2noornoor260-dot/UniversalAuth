@@ -50,6 +50,13 @@ public class FaceUnlockVendorImpl extends Lite {
         }
     }
 
+    public synchronized void resetEnrollProgress() {
+        ensureEngine();
+        if (smartEngine != null) {
+            smartEngine.resetEnrollProgress();
+        }
+    }
+
     @Override
     public void initHandle(String str, UnlockEncryptor unlockEncryptor) {
         this.storagePath = str;
@@ -104,23 +111,32 @@ public class FaceUnlockVendorImpl extends Lite {
 
     @Override
     public void release() {
-        // الإبقاء على المحرك جاهزاً في الذاكرة لفتح القفل بأقصى سرعة
+        // Keep neural models warm in memory for instant wake-and-unlock,
+        // while resetting any transient verification session state.
+        if (smartEngine != null) {
+            smartEngine.resetSessionState();
+        }
     }
 
     @Override
     public int prepare() {
         ensureEngine();
+        if (smartEngine != null) {
+            smartEngine.resetSessionState();
+        }
         return 0;
     }
 
     @Override
     public int prepare(MGULKPowerMode mGULKPowerMode) {
-        ensureEngine();
-        return 0;
+        return prepare();
     }
 
     @Override
     public int reset() {
+        if (smartEngine != null) {
+            smartEngine.resetSessionState();
+        }
         return 0;
     }
 
@@ -229,6 +245,6 @@ public class FaceUnlockVendorImpl extends Lite {
 
     @Override
     public String getVersion() {
-        return "SmartFaceAI-2.0";
+        return "SmartFaceAI-3.0";
     }
-    }
+}

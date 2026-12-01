@@ -53,6 +53,8 @@ class MainActivity : AppCompatActivity(), RemoveFaceControllerCallbacks {
     private lateinit var removeRowText: TextView
     private lateinit var chimeValueText: TextView
     private lateinit var animValueText: TextView
+    private lateinit var securityValueText: TextView
+    private lateinit var nightBrightValueText: TextView
 
     private var isDarkTheme = false
     private var appleBlue = 0
@@ -143,7 +145,7 @@ class MainActivity : AppCompatActivity(), RemoveFaceControllerCallbacks {
             setPadding(0, dp(12), 0, dp(4))
         })
         headerBox.addView(TextView(themedCtx).apply {
-            text = "فتح القفل السريع والحماية ثلاثية الأبعاد"
+            text = "فتح القفل السريع والحماية ثلاثية الأبعاد • 120fps"
             textSize = 14f
             setTextColor(textSecondary)
             gravity = Gravity.CENTER
@@ -230,6 +232,16 @@ class MainActivity : AppCompatActivity(), RemoveFaceControllerCallbacks {
         faceActionsGroup.addView(testRowText)
         faceActionsGroup.addView(createHairlineDivider())
 
+        val previewRow = TextView(themedCtx).apply {
+            text = "معاينة كبسولة قطرة الماء (120fps)"
+            textSize = 16f
+            setTextColor(appleBlue)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            setOnClickListener { showCapsulePreviewPicker() }
+        }
+        faceActionsGroup.addView(previewRow)
+        faceActionsGroup.addView(createHairlineDivider())
+
         removeRowText = TextView(themedCtx).apply {
             text = "إعادة تعيين بيانات الوجه"
             textSize = 16f
@@ -239,8 +251,16 @@ class MainActivity : AppCompatActivity(), RemoveFaceControllerCallbacks {
         faceActionsGroup.addView(removeRowText)
         root.addView(faceActionsGroup)
 
-        root.addView(createSectionLabel("الانتباه والتفاعل الحي"))
+        root.addView(createSectionLabel("الانتباه والأمان الحي"))
         val smartGroup = createInsetGroup()
+
+        val secRow = createPickerRow(
+            title = "مستوى الحماية ومكافحة التزييف",
+            initialVal = getSecurityLabel(smartPrefs.getInt(SmartFaceEngine.KEY_SECURITY_LEVEL, SmartFaceEngine.SECURITY_HIGH)),
+            onClick = { showSecurityLevelPicker() }
+        ) { securityValueText = it }
+        smartGroup.addView(secRow)
+        smartGroup.addView(createHairlineDivider())
 
         smartGroup.addView(createSmartToggleRow(
             title = "طلب الانتباه عند الفتح",
@@ -259,45 +279,42 @@ class MainActivity : AppCompatActivity(), RemoveFaceControllerCallbacks {
         smartGroup.addView(createHairlineDivider())
 
         smartGroup.addView(createSmartToggleRow(
-            title = "كبسولة Face ID ثلاثية الأبعاد",
-            subtitle = "كرة مسح بيضاء تتحول فيزيائياً إلى قفل عند الفتح أو الرفض",
+            title = "كبسولة قطرة الماء ثلاثية الأبعاد",
+            subtitle = "فيزياء سائلة 120fps من حافة الشاشة مع كرة 3D وقفل أبيض",
             key = SmartFaceEngine.KEY_CAPSULE_ANIM,
             defaultVal = true
         ))
         smartGroup.addView(createHairlineDivider())
 
         smartGroup.addView(createSmartToggleRow(
+            title = "الاهتزاز اللمسي (Taptic)",
+            subtitle = "نبضة لمسية دقيقة عند الفتح أو الرفض",
+            key = SmartFaceEngine.KEY_HAPTIC_FEEDBACK,
+            defaultVal = true
+        ))
+        smartGroup.addView(createHairlineDivider())
+
+        smartGroup.addView(createSmartToggleRow(
             title = "لوحة الإضاءة البيضاء في الظلام",
-            subtitle = "تعمل بثبات في الظلام لإضاءة الوجه تلقائياً",
+            subtitle = "تعمل بثبات في الظلام الدامس لإضاءة الوجه تلقائياً",
             key = SmartFaceEngine.KEY_NIGHT_LIGHT,
             defaultVal = true
         ))
         smartGroup.addView(createHairlineDivider())
 
-        val chimeRow = LinearLayout(themedCtx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            setOnClickListener { showChimePicker() }
-        }
-        chimeRow.addView(TextView(themedCtx).apply {
-            text = "نغمة تأكيد الفتح"
-            textSize = 15.5f
-            setTextColor(textPrimary)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        chimeValueText = TextView(themedCtx).apply {
-            text = getChimeLabel(smartPrefs.getString(SmartFaceEngine.KEY_UNLOCK_CHIME_TYPE, "apple_glass"))
-            textSize = 14.5f
-            setTextColor(textSecondary)
-            setPadding(0, 0, dp(6), 0)
-        }
-        chimeRow.addView(chimeValueText)
-        chimeRow.addView(TextView(themedCtx).apply {
-            text = "‹"
-            textSize = 20f
-            setTextColor(textSecondary)
-        })
+        val nightBrightRow = createPickerRow(
+            title = "سطوع الإضاءة الليلية",
+            initialVal = getNightBrightLabel(smartPrefs.getFloat(SmartFaceEngine.KEY_NIGHT_LIGHT_BRIGHTNESS, 0.85f)),
+            onClick = { showNightBrightnessPicker() }
+        ) { nightBrightValueText = it }
+        smartGroup.addView(nightBrightRow)
+        smartGroup.addView(createHairlineDivider())
+
+        val chimeRow = createPickerRow(
+            title = "نغمة تأكيد الفتح",
+            initialVal = getChimeLabel(smartPrefs.getString(SmartFaceEngine.KEY_UNLOCK_CHIME_TYPE, "apple_glass")),
+            onClick = { showChimePicker() }
+        ) { chimeValueText = it }
         smartGroup.addView(chimeRow)
         root.addView(smartGroup)
 
@@ -328,39 +345,133 @@ class MainActivity : AppCompatActivity(), RemoveFaceControllerCallbacks {
         ))
         lockBehaviorGroup.addView(createHairlineDivider())
 
-        val animRow = LinearLayout(themedCtx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            setOnClickListener { showUnlockAnimationPicker() }
-        }
-        animRow.addView(TextView(themedCtx).apply {
-            text = "حركة فتح القفل"
-            textSize = 15.5f
-            setTextColor(textPrimary)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        animValueText = TextView(themedCtx).apply {
-            text = getAnimLabel(sysPrefs.unlockAnimation.get())
-            textSize = 14.5f
-            setTextColor(textSecondary)
-            setPadding(0, 0, dp(6), 0)
-        }
-        animRow.addView(animValueText)
-        animRow.addView(TextView(themedCtx).apply {
-            text = "‹"
-            textSize = 20f
-            setTextColor(textSecondary)
-        })
+        val animRow = createPickerRow(
+            title = "حركة فتح القفل",
+            initialVal = getAnimLabel(sysPrefs.unlockAnimation.get()),
+            onClick = { showUnlockAnimationPicker() }
+        ) { animValueText = it }
         lockBehaviorGroup.addView(animRow)
         root.addView(lockBehaviorGroup)
 
         root.addView(createSectionFootnote(
-            "الحماية ثلاثية الأبعاد، تحليل انحناء الوجه غير المستوي، وكشف الورق والشاشات مفعّلة بشكل صارم لمنع أي محاولة تزييف."
+            "الحماية ثلاثية الأبعاد، تحليل العمق 468 نقطة، التشفير العتادي AES-256-GCM، ومكافحة التزييف العصبي مفعّلة بوضع Fail-Closed."
         ))
 
         scroll.addView(root)
         setContentView(scroll)
+    }
+
+    private fun createPickerRow(
+        title: String,
+        initialVal: String,
+        onClick: () -> Unit,
+        bindValueView: (TextView) -> Unit
+    ): LinearLayout {
+        val row = LinearLayout(themedCtx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            setOnClickListener { onClick() }
+        }
+        row.addView(TextView(themedCtx).apply {
+            text = title
+            textSize = 15.5f
+            setTextColor(textPrimary)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        val valueTv = TextView(themedCtx).apply {
+            text = initialVal
+            textSize = 14.5f
+            setTextColor(textSecondary)
+            setPadding(0, 0, dp(6), 0)
+        }
+        bindValueView(valueTv)
+        row.addView(valueTv)
+        row.addView(TextView(themedCtx).apply {
+            text = "‹"
+            textSize = 20f
+            setTextColor(textSecondary)
+        })
+        return row
+    }
+
+    private fun showCapsulePreviewPicker() {
+        if (!isAccessServiceEnabled(this, LockscreenFaceAuthService::class.java)) {
+            Toast.makeText(this, "فعّل خدمة شاشة القفل (Accessibility) أولاً لعرض المعاينة", Toast.LENGTH_LONG).show()
+            return
+        }
+        val items = arrayOf("معاينة فتح القفل (قطرة الماء ← قفل مفتوح)", "معاينة الرفض (محاولة فتح ← ارتداد مغلق)")
+        AlertDialog.Builder(themedCtx)
+            .setTitle("معاينة كبسولة قطرة الماء 120fps")
+            .setItems(items) { _, which ->
+                val mode = if (which == 0) "unlock" else "reject"
+                sendBroadcast(Intent(LockscreenFaceAuthService.ACTION_PREVIEW_CAPSULE).apply {
+                    setPackage(packageName)
+                    putExtra(LockscreenFaceAuthService.EXTRA_PREVIEW_MODE, mode)
+                })
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun getSecurityLabel(level: Int): String = when (level) {
+        SmartFaceEngine.SECURITY_BALANCED -> "متوازن سريع"
+        SmartFaceEngine.SECURITY_MAXIMUM -> "أمان أقصى"
+        else -> "أمان عالي"
+    }
+
+    private fun showSecurityLevelPicker() {
+        val labels = arrayOf(
+            "متوازن سريع (فتح فوري من إطار واحد)",
+            "أمان عالي — موصى به (توازن مثالي بين السرعة والحماية)",
+            "أمان أقصى (أشد صرامة ضد التزييف)"
+        )
+        val values = intArrayOf(
+            SmartFaceEngine.SECURITY_BALANCED,
+            SmartFaceEngine.SECURITY_HIGH,
+            SmartFaceEngine.SECURITY_MAXIMUM
+        )
+        val current = smartPrefs.getInt(SmartFaceEngine.KEY_SECURITY_LEVEL, SmartFaceEngine.SECURITY_HIGH)
+        val currentIdx = values.indexOf(current).coerceAtLeast(0)
+
+        AlertDialog.Builder(themedCtx)
+            .setTitle("مستوى الحماية ومكافحة التزييف")
+            .setSingleChoiceItems(labels, currentIdx) { dialog, which ->
+                val chosen = values[which]
+                smartPrefs.edit().putInt(SmartFaceEngine.KEY_SECURITY_LEVEL, chosen).apply()
+                securityValueText.text = getSecurityLabel(chosen)
+                dialog.dismiss()
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun getNightBrightLabel(valF: Float): String = when {
+        valF <= 0.68f -> "هادئ (60%)"
+        valF >= 0.94f -> "قوي (100%)"
+        else -> "متوازن (85%)"
+    }
+
+    private fun showNightBrightnessPicker() {
+        val labels = arrayOf("هادئ (60%)", "متوازن (85%)", "قوي (100%)")
+        val values = floatArrayOf(0.60f, 0.85f, 1.0f)
+        val current = smartPrefs.getFloat(SmartFaceEngine.KEY_NIGHT_LIGHT_BRIGHTNESS, 0.85f)
+        val currentIdx = when {
+            current <= 0.68f -> 0
+            current >= 0.94f -> 2
+            else -> 1
+        }
+
+        AlertDialog.Builder(themedCtx)
+            .setTitle("سطوع لوحة الإضاءة الليلية")
+            .setSingleChoiceItems(labels, currentIdx) { dialog, which ->
+                val chosen = values[which]
+                smartPrefs.edit().putFloat(SmartFaceEngine.KEY_NIGHT_LIGHT_BRIGHTNESS, chosen).apply()
+                nightBrightValueText.text = getNightBrightLabel(chosen)
+                dialog.dismiss()
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
     }
 
     private fun getChimeLabel(key: String?): String {
@@ -569,7 +680,7 @@ class MainActivity : AppCompatActivity(), RemoveFaceControllerCallbacks {
 
         if (isEnrolled) {
             statusTitle.text = "التعرّف على الوجه مُفعّل"
-            statusSubtitle.text = "البصمة رباعية الزوايا مشفّرة ومحفوظة بأمان"
+            statusSubtitle.text = "البصمة رباعية الزوايا مشفّرة عتادياً بـ AES-256-GCM"
             enrollRowText.text = "إعادة إعداد مظهر الوجه"
 
             testRowText.alpha = 1.0f
