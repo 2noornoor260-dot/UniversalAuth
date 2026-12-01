@@ -215,12 +215,13 @@ public class Module implements IXposedHookLoadPackage {
 
     private void addHookEarlyUnlock(Class<?> kumClazz, XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
         Field mStatusBarStateControllerField = findFieldInHierarchy(kumClazz, "mStatusBarStateController");
-        Field mKeyguardIsVisibleField;
+        Field tempKeyguardIsVisibleField;
         try {
-            mKeyguardIsVisibleField = findFieldInHierarchy(kumClazz, "mKeyguardShowing");
+            tempKeyguardIsVisibleField = findFieldInHierarchy(kumClazz, "mKeyguardShowing");
         } catch (NoSuchFieldException ignored) {
-            mKeyguardIsVisibleField = findFieldInHierarchy(kumClazz, "mKeyguardIsVisible");
+            tempKeyguardIsVisibleField = findFieldInHierarchy(kumClazz, "mKeyguardIsVisible");
         }
+        final Field mKeyguardIsVisibleField = tempKeyguardIsVisibleField;
         Field mDeviceInteractiveField = findFieldInHierarchy(kumClazz, "mDeviceInteractive");
         Field mGoingToSleepField = findFieldInHierarchy(kumClazz, "mGoingToSleep");
         Field mContextField = findFieldInHierarchy(kumClazz, "mContext");
